@@ -146,6 +146,7 @@ public sealed class AdminConfigService
             DefaultMaxConcurrencyWaitSeconds = config.DefaultMaxConcurrencyWaitSeconds ?? 0,
             DefaultMaxPoolSize = config.DefaultMaxPoolSize ?? 0,
             DefaultConnectTimeoutSeconds = config.DefaultConnectTimeoutSeconds ?? 0,
+            MaxQueryTimeoutSeconds = config.MaxQueryTimeoutSeconds ?? 0,
             Projects = projects
         };
     }
@@ -295,6 +296,7 @@ public sealed class AdminConfigService
             DefaultMaxConcurrencyWaitSeconds = request.DefaultMaxConcurrencyWaitSeconds ?? current.DefaultMaxConcurrencyWaitSeconds,
             DefaultMaxPoolSize = request.DefaultMaxPoolSize ?? current.DefaultMaxPoolSize,
             DefaultConnectTimeoutSeconds = request.DefaultConnectTimeoutSeconds ?? current.DefaultConnectTimeoutSeconds,
+            MaxQueryTimeoutSeconds = request.MaxQueryTimeoutSeconds ?? current.MaxQueryTimeoutSeconds,
             // port/maintenance 独立于 projects/keywords：保存 projects 时原样透传，避免全量替换丢失
             Port = current.Port,
             Maintenance = current.Maintenance,
@@ -763,6 +765,7 @@ public sealed class AdminConfigService
             DefaultMaxConcurrencyWaitSeconds = current.DefaultMaxConcurrencyWaitSeconds,
             DefaultMaxPoolSize = current.DefaultMaxPoolSize,
             DefaultConnectTimeoutSeconds = current.DefaultConnectTimeoutSeconds,
+            MaxQueryTimeoutSeconds = current.MaxQueryTimeoutSeconds,
             // 关键防回归：port 必须透传，否则保存 maintenance 会把端口写丢（重启后回退默认）
             Port = current.Port,
             Maintenance = new MaintenanceConfig
@@ -806,6 +809,7 @@ public sealed class AdminConfigService
             DefaultMaxConcurrencyWaitSeconds = current.DefaultMaxConcurrencyWaitSeconds,
             DefaultMaxPoolSize = current.DefaultMaxPoolSize,
             DefaultConnectTimeoutSeconds = current.DefaultConnectTimeoutSeconds,
+            MaxQueryTimeoutSeconds = current.MaxQueryTimeoutSeconds,
             Port = port,
             Maintenance = current.Maintenance,
             Projects = current.Projects

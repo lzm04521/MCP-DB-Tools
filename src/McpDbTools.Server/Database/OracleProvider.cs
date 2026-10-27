@@ -44,22 +44,32 @@ public sealed class OracleProvider : DatabaseProviderBase
         }
 
         (string planSql, string readSql) = BuildExplainStatements(sql);
+        // 执行阶段服务端硬取消：读路径用 min(环境 commandTimeout, 全局读上限)；
+        // ODP.NET 3.21 的 CommandTimeout 无效，网络挂起只能靠 CTS 中止
+        using var queryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        queryCts.CancelAfter(TimeSpan.FromSeconds(db.ReadCommandTimeout));
         try
         {
             await using (DbCommand plan = conn.CreateCommand())
             {
                 plan.CommandText = planSql;
-                plan.CommandTimeout = db.CommandTimeout;
-                await plan.ExecuteNonQueryAsync(ct);
+                plan.CommandTimeout = db.ReadCommandTimeout;
+                await plan.ExecuteNonQueryAsync(queryCts.Token);
             }
 
             await using DbCommand read = conn.CreateCommand();
             read.CommandText = readSql;
-            read.CommandTimeout = db.CommandTimeout;
-            await using DbDataReader reader = await read.ExecuteReaderAsync(ct);
-            var (columns, rows, truncated) = await ReadAsync(reader, db.MaxRows, ct);
+            read.CommandTimeout = db.ReadCommandTimeout;
+            await using DbDataReader reader = await read.ExecuteReaderAsync(queryCts.Token);
+            var (columns, rows, truncated) = await ReadAsync(reader, db.MaxRows, queryCts.Token);
             sw.Stop();
             return QueryResult.Ok(project, DatabaseType.ToString(), columns, rows, db.MaxRows, truncated, sw.ElapsedMilliseconds, db.Environment);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // 服务端执行超时 CTS 触发（外部未取消）
+            sw.Stop();
+            return QueryResult.Fail(project, DatabaseType.ToString(), QueryTimeoutMessage(db.ReadCommandTimeout), "QUERY_TIMEOUT", sw.ElapsedMilliseconds, db.Environment);
         }
         catch (DbException ex)
         {

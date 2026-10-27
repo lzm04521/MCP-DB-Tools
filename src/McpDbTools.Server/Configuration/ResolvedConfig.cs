@@ -74,6 +74,13 @@ public sealed record ResolvedDatabase
     public required int MaxRows { get; init; }
     public required int CommandTimeout { get; init; }
 
+    /// <summary>
+    /// 只读语句有效超时（秒）= min(CommandTimeout, 全局 maxQueryTimeoutSeconds，内置默认 300)。
+    /// 读执行路径用：驱动 CommandTimeout 与服务端 CTS 硬取消共用此值；写路径用 CommandTimeout。
+    /// ODP.NET 3.21 的 CommandTimeout 无效（23c 起才支持），CTS 硬取消是 Oracle 挂起的唯一保障。
+    /// </summary>
+    public required int ReadCommandTimeout { get; init; }
+
     /// <summary>连接池上限（已应用全局默认/环境级覆盖）。</summary>
     public required int MaxPoolSize { get; init; }
 
@@ -101,6 +108,8 @@ public static class ResolvedConfigBuilder
     private const int DefaultMaxPoolSize = 100;
     // 客户端 MCP 工具超时普遍 30s：建连超时须显著小于它，FAIL 才能先于客户端超时返回（doc/20260901 第三批）
     private const int DefaultConnectTimeoutSeconds = 15;
+    // 只读语句服务端硬上限：AI 会话等待 5 分钟已无意义（审计 60 天 P99=19s、>300s 占 0.03%）
+    private const int DefaultMaxQueryTimeoutSeconds = 300;
 
     public static ResolvedConfig Build(DatabasesConfig raw)
     {
@@ -109,6 +118,7 @@ public static class ResolvedConfigBuilder
         int globalWaitSeconds = raw.DefaultMaxConcurrencyWaitSeconds is int w && w > 0 ? w : DefaultMaxConcurrencyWaitSeconds;
         int globalMaxPoolSize = raw.DefaultMaxPoolSize is int p && p > 0 ? p : DefaultMaxPoolSize;
         int globalConnectTimeout = raw.DefaultConnectTimeoutSeconds is int t && t > 0 ? t : DefaultConnectTimeoutSeconds;
+        int globalMaxQueryTimeout = raw.MaxQueryTimeoutSeconds is int q && q > 0 ? q : DefaultMaxQueryTimeoutSeconds;
 
         var projects = new Dictionary<string, ResolvedProject>(StringComparer.OrdinalIgnoreCase);
         foreach ((string projectName, ProjectConfig proj) in raw.Projects)
@@ -157,6 +167,8 @@ public static class ResolvedConfigBuilder
                 int maxPoolSize = db.MaxPoolSize > 0 ? db.MaxPoolSize : globalMaxPoolSize;
                 int connectTimeout = db.ConnectTimeoutSeconds > 0 ? db.ConnectTimeoutSeconds : globalConnectTimeout;
                 int maxConcurrency = db.MaxConcurrency > 0 ? db.MaxConcurrency : globalMaxConcurrency;
+                // 客户端 30s 已放弃后服务端继续执行只是空耗数据库；120s 覆盖全部非断连慢查询场景（doc/20260901 第三批）
+                int commandTimeout = db.CommandTimeout <= 0 ? 120 : db.CommandTimeout;
 
                 string finalConnectionString = BuildConnectionString(db.ConnectionString, db.Type, maxPoolSize, connectTimeout);
 
@@ -171,8 +183,9 @@ public static class ResolvedConfigBuilder
                     ConnectionString = finalConnectionString,
                     DatabaseName = ResolveDatabaseName(db.ConnectionString, db.Type),
                     MaxRows = db.MaxRows <= 0 ? 1000 : db.MaxRows,
-                    // 客户端 30s 已放弃后服务端继续执行只是空耗数据库；120s 覆盖全部非断连慢查询场景（doc/20260901 第三批）
-                    CommandTimeout = db.CommandTimeout <= 0 ? 120 : db.CommandTimeout,
+                    CommandTimeout = commandTimeout,
+                    // 只读路径服务端硬上限取两者较小值；写路径（CommandTimeout）不受全局上限约束
+                    ReadCommandTimeout = Math.Min(commandTimeout, globalMaxQueryTimeout),
                     MaxPoolSize = maxPoolSize,
                     ConnectTimeoutSeconds = connectTimeout,
                     MaxConcurrency = maxConcurrency,

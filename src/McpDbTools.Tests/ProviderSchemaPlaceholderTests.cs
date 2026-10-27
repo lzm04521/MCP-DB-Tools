@@ -138,6 +138,7 @@ public class ProviderSchemaPlaceholderTests
         AllowWrite = false,
         MaxRows = 1000,
         CommandTimeout = 30,
+        ReadCommandTimeout = 30,
         MaxPoolSize = 100,
         ConnectTimeoutSeconds = 15,
         MaxConcurrency = 4,

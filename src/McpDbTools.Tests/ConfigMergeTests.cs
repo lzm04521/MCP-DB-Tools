@@ -225,6 +225,126 @@ public class ConfigMergeTests
     }
 
     [Fact]
+    public void ReadCommandTimeout_CappedAtDefault300_WhenGlobalNotConfigured()
+    {
+        // 全局未配 maxQueryTimeoutSeconds + 环境 commandTimeout=600 → 读路径取两者较小值 300，写路径保持 600
+        var raw = new DatabasesConfig
+        {
+            Projects = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["p"] = new ProjectConfig
+                {
+                    Environments = new Dictionary<string, DatabaseConfig>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["prod"] = Db(DatabaseType.Oracle, timeout: 600)
+                    }
+                }
+            }
+        };
+
+        ResolvedDatabase db = ResolvedConfigBuilder.Build(raw).Projects["p"].Environments["prod"];
+
+        Assert.Equal(600, db.CommandTimeout);
+        Assert.Equal(300, db.ReadCommandTimeout);
+    }
+
+    [Fact]
+    public void ReadCommandTimeout_GlobalLower_WinsOverEnvTimeout()
+    {
+        // 全局配 100（比环境 600 小）→ 读路径被收紧到 100
+        var raw = new DatabasesConfig
+        {
+            MaxQueryTimeoutSeconds = 100,
+            Projects = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["p"] = new ProjectConfig
+                {
+                    Environments = new Dictionary<string, DatabaseConfig>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["prod"] = Db(DatabaseType.SqlServer, timeout: 600)
+                    }
+                }
+            }
+        };
+
+        ResolvedDatabase db = ResolvedConfigBuilder.Build(raw).Projects["p"].Environments["prod"];
+
+        Assert.Equal(100, db.ReadCommandTimeout);
+    }
+
+    [Fact]
+    public void ReadCommandTimeout_GlobalHigher_EnvTimeoutWins()
+    {
+        // 全局配 900（比环境 600 大）→ 读路径取环境值 600：全局只是上限，不放大
+        var raw = new DatabasesConfig
+        {
+            MaxQueryTimeoutSeconds = 900,
+            Projects = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["p"] = new ProjectConfig
+                {
+                    Environments = new Dictionary<string, DatabaseConfig>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["prod"] = Db(DatabaseType.SqlServer, timeout: 600)
+                    }
+                }
+            }
+        };
+
+        ResolvedDatabase db = ResolvedConfigBuilder.Build(raw).Projects["p"].Environments["prod"];
+
+        Assert.Equal(600, db.ReadCommandTimeout);
+    }
+
+    [Fact]
+    public void ReadCommandTimeout_InvalidGlobal_FallsBackTo300()
+    {
+        // 全局配非法值（<=0）→ 回退内置默认 300（与并发/池类全局配置同规则）
+        var raw = new DatabasesConfig
+        {
+            MaxQueryTimeoutSeconds = -5,
+            Projects = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["p"] = new ProjectConfig
+                {
+                    Environments = new Dictionary<string, DatabaseConfig>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["prod"] = Db(DatabaseType.MySql, timeout: 600)
+                    }
+                }
+            }
+        };
+
+        ResolvedDatabase db = ResolvedConfigBuilder.Build(raw).Projects["p"].Environments["prod"];
+
+        Assert.Equal(300, db.ReadCommandTimeout);
+    }
+
+    [Fact]
+    public void ReadCommandTimeout_EnvTimeoutInvalid_CapDefault120()
+    {
+        // 环境未配 commandTimeout（回退默认 120）→ 读路径 120 < 300，取 120
+        var raw = new DatabasesConfig
+        {
+            Projects = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["p"] = new ProjectConfig
+                {
+                    Environments = new Dictionary<string, DatabaseConfig>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["prod"] = Db(DatabaseType.PostgreSql)
+                    }
+                }
+            }
+        };
+
+        ResolvedDatabase db = ResolvedConfigBuilder.Build(raw).Projects["p"].Environments["prod"];
+
+        Assert.Equal(120, db.CommandTimeout);
+        Assert.Equal(120, db.ReadCommandTimeout);
+    }
+
+    [Fact]
     public void RequiresVpn_DefaultsToTrue_WhenMissing()
     {
         // 存量 config.json 无 requiresVpn 字段（null）→ 项目与环境快照均默认 true

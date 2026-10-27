@@ -40,14 +40,22 @@ public sealed class SqlServerProvider : DatabaseProviderBase
         }
 
         string[] seq = BuildShowPlanSequence(sql);
+        // 执行阶段服务端硬取消：读路径用 min(环境 commandTimeout, 全局读上限)
+        using var queryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        queryCts.CancelAfter(TimeSpan.FromSeconds(db.ReadCommandTimeout));
         try
         {
             await using (DbCommand on = conn.CreateCommand())
             {
                 on.CommandText = seq[0];
-                on.CommandTimeout = db.CommandTimeout;
-                await on.ExecuteNonQueryAsync(ct);
+                on.CommandTimeout = db.ReadCommandTimeout;
+                await on.ExecuteNonQueryAsync(queryCts.Token);
             }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // 服务端执行超时 CTS 触发（外部未取消）
+            return QueryResult.Fail(project, DatabaseType.ToString(), QueryTimeoutMessage(db.ReadCommandTimeout), "QUERY_TIMEOUT", sw.ElapsedMilliseconds, db.Environment);
         }
         catch (DbException ex)
         {
@@ -59,11 +67,17 @@ public sealed class SqlServerProvider : DatabaseProviderBase
         {
             await using DbCommand plan = conn.CreateCommand();
             plan.CommandText = seq[1];
-            plan.CommandTimeout = db.CommandTimeout;
-            await using DbDataReader reader = await plan.ExecuteReaderAsync(ct);
-            var (columns, rows, truncated) = await ReadAsync(reader, db.MaxRows, ct);
+            plan.CommandTimeout = db.ReadCommandTimeout;
+            await using DbDataReader reader = await plan.ExecuteReaderAsync(queryCts.Token);
+            var (columns, rows, truncated) = await ReadAsync(reader, db.MaxRows, queryCts.Token);
             sw.Stop();
             return QueryResult.Ok(project, DatabaseType.ToString(), columns, rows, db.MaxRows, truncated, sw.ElapsedMilliseconds, db.Environment);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // 服务端执行超时 CTS 触发（外部未取消）
+            sw.Stop();
+            return QueryResult.Fail(project, DatabaseType.ToString(), QueryTimeoutMessage(db.ReadCommandTimeout), "QUERY_TIMEOUT", sw.ElapsedMilliseconds, db.Environment);
         }
         finally
         {

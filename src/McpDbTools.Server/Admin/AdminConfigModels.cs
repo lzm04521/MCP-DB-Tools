@@ -46,6 +46,10 @@ public sealed class AdminConfigResponse
     [JsonPropertyName("defaultConnectTimeoutSeconds")]
     public int DefaultConnectTimeoutSeconds { get; init; }
 
+    /// <summary>只读语句服务端硬超时上限（秒）。0/未配置表示用内置默认 300。</summary>
+    [JsonPropertyName("maxQueryTimeoutSeconds")]
+    public int MaxQueryTimeoutSeconds { get; init; }
+
     [JsonPropertyName("projects")]
     public List<AdminProjectDto> Projects { get; init; } = new();
 }
@@ -74,6 +78,10 @@ public sealed class AdminConfigRequest
 
     [JsonPropertyName("defaultConnectTimeoutSeconds")]
     public int? DefaultConnectTimeoutSeconds { get; init; }
+
+    /// <summary>只读语句服务端硬超时上限（秒）。null 保持当前值；0/非法表示用内置默认 300。</summary>
+    [JsonPropertyName("maxQueryTimeoutSeconds")]
+    public int? MaxQueryTimeoutSeconds { get; init; }
 
     /// <summary>
     /// 项目列表。缺失/显式 null 视为非法请求（拒绝保存，防止误清空配置）；

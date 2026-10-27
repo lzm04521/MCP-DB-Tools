@@ -95,7 +95,7 @@ PostgreSQL 标识符未加引号会折叠为小写；不区分大小写的模糊
 - **读成功（db_query / db_explain）**：首行状态行 `OK {行数} rows @项目/环境 (类型[, offset=N]) {耗时} [truncated, nextOffset=M]`（耗时如 `823ms`/`12.3s`），第 2 行列名，其后数据行 TSV——制表符分列、换行分行、`\N` 表示 NULL、空字段为空字符串；值内 tab/换行/反斜杠转义为 `\t`/`\n`/`\r`/`\\`；二进制列显示 `<binary NB>`（json 档保留 base64）。读语句 ≥5s 时输出末尾附 `提示: 慢查询 …，建议用 db_explain 分析执行计划`。
 - **写成功**：`OK {N} affected @项目/环境 (类型) {耗时}` 单行。
 - **dryRun 预估**：`OK ~{N} affected (estimated) @项目/环境 (类型) {耗时}` 单行。
-- **失败**：`FAIL {错误码} @项目/环境: {错误消息}`（消息可能多行跟随）。db_query 猜列名/表名报错时，消息自动附相关表真实列清单（`表 X 列: ...`，已去重）或相近表（`相近表: ...`），直接据此改写 SQL，无需再查 schema。**连接类失败**（`QUERY_CONNECT_TIMEOUT`，15 秒内快速返回）消息按项目配置提示"疑似 VPN 未连接"或"疑似网络不通"，并明示**请停止重试**——收到即停手并告知用户检查网络/VPN，不要连续盲试（每次重试都白等）。
+- **失败**：`FAIL {错误码} @项目/环境: {错误消息}`（消息可能多行跟随）。db_query 猜列名/表名报错时，消息自动附相关表真实列清单（`表 X 列: ...`，已去重）或相近表（`相近表: ...`），直接据此改写 SQL，无需再查 schema。**连接类失败**（`QUERY_CONNECT_TIMEOUT`，15 秒内快速返回）消息按项目配置提示"疑似 VPN 未连接"或"疑似网络不通"，并明示**请停止重试**——收到即停手并告知用户检查网络/VPN，不要连续盲试（每次重试都白等）。**读查询超时**（`QUERY_TIMEOUT`，服务端硬上限默认 300 秒）——收到即停手：缩小时间范围/加等值过滤/分页，或先用 `db_explain` 看执行计划，不要原样重试。
 - **db_schema**：首行 `OK tables @项目/环境 (类型)`（表模式为 `table=名`，模糊搜为 `tables~模式`，列名反查为 `column=名`），其后每段以 `# 段名 (行数)` 起始 + 列名行 + TSV 数据。
 - **db_list**：项目索引每项目一行 `name (default env)`；环境详情每环境一行（`name→type→databaseName→prod=y|n→write=y|n→maxRows=N`，tab 分列）。
 
@@ -108,6 +108,12 @@ PostgreSQL 标识符未加引号会折叠为小写；不区分大小写的模糊
 补表/列中文注释（建表规范类任务）用 `COMMENT ON TABLE t IS '...'` / `COMMENT ON COLUMN t.c IS '...'`，写环境直接放行；只读与生产环境拒绝，不要尝试。
 
 ## 执行计划（db_explain，慢查询分析）
+
+主动使用时机（不要等失败才想起）：
+
+- db_query 状态行耗时 ≥5s 或末尾带慢查询提示时：先 `db_explain` 看计划再改写 SQL，不要原样重试（重试只是再慢一次）。
+- 大表上首次执行复杂 SQL（多表 JOIN / OR / NOT IN / 前导通配 LIKE / 索引列上套函数）之前，先 explain 确认能走索引。
+- 聚合、`COUNT(*)` 影响行数不明时，用计划中的行数估算预判规模，再决定是否执行。
 
 慢 SQL 分析工作流：`db_explain(project, sql)` 看计划（仅只读语句）→ 关注全表扫描/大行数估算节点 → 疑缺索引时用 `db_schema(project, table=...)` 的 `indexes` 段核对现状（注意索引逐环境差异）→ 需要加索引时给出 DDL 建议由人确认执行。SQL Server 返回 SHOWPLAN 计划列（不实际执行）；Oracle 经 DBMS_XPLAN 输出；不支持 EXPLAIN ANALYZE。
 

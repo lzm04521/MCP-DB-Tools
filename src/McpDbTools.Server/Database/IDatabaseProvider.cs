@@ -126,6 +126,12 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
         ? $"连接超时（{seconds} 秒）——疑似 VPN 未连接，请停止重试并提示用户检查 VPN"
         : $"连接超时（{seconds} 秒）——疑似网络不通，请停止重试并提示用户检查网络";
 
+    internal static string QueryTimeoutMessage(int seconds) =>
+        $"查询超过 {seconds} 秒被服务端中止——建议：缩小时间范围/加等值过滤/分页，或先用 db_explain 查看执行计划";
+
+    internal static string WriteTimeoutMessage(int seconds) =>
+        $"写操作超过 {seconds} 秒被服务端中止——建议：缩小影响范围分批执行";
+
     public async Task<QueryResult> ExecuteQueryAsync(string project, ResolvedDatabase db, string sql, int maxRows, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
@@ -150,18 +156,29 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
 
             await using DbCommand cmd = conn.CreateCommand();
             cmd.CommandText = sql;
-            cmd.CommandTimeout = db.CommandTimeout;
+            cmd.CommandTimeout = db.ReadCommandTimeout;
 
-            await using DbDataReader reader = await cmd.ExecuteReaderAsync(ct);
+            // 执行阶段服务端硬取消：读上限 = min(环境 commandTimeout, 全局 maxQueryTimeoutSeconds)。
+            // ODP.NET 3.21 的 CommandTimeout 无效（23c 起才支持），网络挂起只能靠 CTS 中止。
+            using var queryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            queryCts.CancelAfter(TimeSpan.FromSeconds(db.ReadCommandTimeout));
 
-            var (columns, rows, truncated) = await ReadAsync(reader, maxRows, ct);
+            await using DbDataReader reader = await cmd.ExecuteReaderAsync(queryCts.Token);
+
+            var (columns, rows, truncated) = await ReadAsync(reader, maxRows, queryCts.Token);
             sw.Stop();
 
             return QueryResult.Ok(project, DatabaseType.ToString(), columns, rows, maxRows, truncated, sw.ElapsedMilliseconds, db.Environment);
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // 服务端执行超时 CTS 触发（外部未取消）：包装为 QUERY_TIMEOUT，引导缩范围或先看执行计划
+            sw.Stop();
+            return QueryResult.Fail(project, DatabaseType.ToString(), QueryTimeoutMessage(db.ReadCommandTimeout), "QUERY_TIMEOUT", sw.ElapsedMilliseconds, db.Environment);
+        }
         catch (OperationCanceledException)
         {
-            throw; // 取消向上传播，不包装
+            throw; // 客户端取消向上传播，不包装
         }
         catch (TimeoutException ex)
         {
@@ -202,13 +219,23 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
             cmd.CommandText = sql;
             cmd.CommandTimeout = db.CommandTimeout;
 
-            int affected = await cmd.ExecuteNonQueryAsync(ct);
+            // 写路径硬取消用环境 commandTimeout（批量写/DDL 可能合理地长，不受全局读上限约束）
+            using var queryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            queryCts.CancelAfter(TimeSpan.FromSeconds(db.CommandTimeout));
+
+            int affected = await cmd.ExecuteNonQueryAsync(queryCts.Token);
             sw.Stop();
             return QueryResult.OkWrite(project, DatabaseType.ToString(), affected, sw.ElapsedMilliseconds, db.Environment);
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // 服务端执行超时 CTS 触发（外部未取消）
+            sw.Stop();
+            return QueryResult.Fail(project, DatabaseType.ToString(), WriteTimeoutMessage(db.CommandTimeout), "QUERY_TIMEOUT", sw.ElapsedMilliseconds, db.Environment);
+        }
         catch (OperationCanceledException)
         {
-            throw; // 取消向上传播，不包装
+            throw; // 客户端取消向上传播，不包装
         }
         catch (TimeoutException ex)
         {
@@ -275,6 +302,10 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
                 return new[] { new SchemaSection("tables", QueryResult.Fail(project, DatabaseType.ToString(), ConnectTimeoutMessage(db.ConnectTimeoutSeconds, db.RequiresVpn), "QUERY_CONNECT_TIMEOUT", 0, db.Environment)) };
             }
 
+            // 段循环共享执行硬取消：元数据查询同样受读上限约束（总预算 = ReadCommandTimeout）
+            using var queryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            queryCts.CancelAfter(TimeSpan.FromSeconds(db.ReadCommandTimeout));
+
             var results = new List<SchemaSection>();
             foreach (SchemaSectionTemplate section in sections)
             {
@@ -283,7 +314,7 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
                     await using DbCommand cmd = conn.CreateCommand();
                     (string sectionSql, string paramName) = AdaptSchemaTemplate(section.Sql);
                     cmd.CommandText = sectionSql;
-                    cmd.CommandTimeout = db.CommandTimeout;
+                    cmd.CommandTimeout = db.ReadCommandTimeout;
                     if (section.HasTableParam)
                     {
                         DbParameter p = cmd.CreateParameter();
@@ -291,8 +322,8 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
                         p.Value = table;
                         cmd.Parameters.Add(p);
                     }
-                    await using DbDataReader reader = await cmd.ExecuteReaderAsync(ct);
-                    var (columns, rows, truncated) = await ReadAsync(reader, db.MaxRows, ct);
+                    await using DbDataReader reader = await cmd.ExecuteReaderAsync(queryCts.Token);
+                    var (columns, rows, truncated) = await ReadAsync(reader, db.MaxRows, queryCts.Token);
                     results.Add(new SchemaSection(section.Name, QueryResult.Ok(project, DatabaseType.ToString(), columns, rows, db.MaxRows, truncated, 0, db.Environment)));
                 }
                 catch (DbException ex)
@@ -307,9 +338,14 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
             }
             return results;
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // 服务端执行超时 CTS 触发（外部未取消）
+            return new[] { new SchemaSection("tables", QueryResult.Fail(project, DatabaseType.ToString(), QueryTimeoutMessage(db.ReadCommandTimeout), "QUERY_TIMEOUT", 0, db.Environment)) };
+        }
         catch (OperationCanceledException)
         {
-            throw; // 取消向上传播，不包装
+            throw; // 客户端取消向上传播，不包装
         }
         catch (DbException ex)
         {
@@ -342,19 +378,28 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
             await using DbCommand cmd = conn.CreateCommand();
             (string adaptedSql, string paramName) = AdaptSchemaTemplate(sql);
             cmd.CommandText = adaptedSql;
-            cmd.CommandTimeout = db.CommandTimeout;
+            cmd.CommandTimeout = db.ReadCommandTimeout;
             DbParameter p = cmd.CreateParameter();
             p.ParameterName = paramName;
             p.Value = paramValue;
             cmd.Parameters.Add(p);
 
-            await using DbDataReader reader = await cmd.ExecuteReaderAsync(ct);
-            var (columns, rows, truncated) = await ReadAsync(reader, db.MaxRows, ct);
+            // 执行阶段服务端硬取消：与 ExecuteQueryAsync 读路径一致
+            using var queryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            queryCts.CancelAfter(TimeSpan.FromSeconds(db.ReadCommandTimeout));
+
+            await using DbDataReader reader = await cmd.ExecuteReaderAsync(queryCts.Token);
+            var (columns, rows, truncated) = await ReadAsync(reader, db.MaxRows, queryCts.Token);
             return QueryResult.Ok(project, DatabaseType.ToString(), columns, rows, db.MaxRows, truncated, 0, db.Environment);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // 服务端执行超时 CTS 触发（外部未取消）
+            return QueryResult.Fail(project, DatabaseType.ToString(), QueryTimeoutMessage(db.ReadCommandTimeout), "QUERY_TIMEOUT", 0, db.Environment);
         }
         catch (OperationCanceledException)
         {
-            throw; // 取消向上传播，不包装
+            throw; // 客户端取消向上传播，不包装
         }
         catch (DbException ex)
         {

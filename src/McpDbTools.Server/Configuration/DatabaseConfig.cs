@@ -143,6 +143,13 @@ public sealed class DatabasesConfig
     public int? DefaultConnectTimeoutSeconds { get; init; }
 
     /// <summary>
+    /// 只读语句执行的服务端硬超时上限（秒）。未配置/非法时内置默认 300。
+    /// 读路径有效超时 = min(环境 commandTimeout, 本值)；写路径不受此限（用环境 commandTimeout）。
+    /// </summary>
+    [JsonPropertyName("maxQueryTimeoutSeconds")]
+    public int? MaxQueryTimeoutSeconds { get; init; }
+
+    /// <summary>
     /// 服务监听端口（Admin UI 与 MCP 共用同一端口）。null/未配置时启动用内置默认 61123。
     /// 改后需重启进程才生效（Kestrel 启动时绑定端口）。保存 projects/keywords/maintenance 时原样透传。
     /// </summary>
