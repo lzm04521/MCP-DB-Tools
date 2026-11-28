@@ -10,6 +10,7 @@
 
 - **AI 友好返回**：缺省 text 纯文本（状态行 + 列名行 + TSV 数据），无 JSON 外壳与转义税，省 token
 - **安全分级**：只读白名单 + 三层黑名单 + 写环境白名单 + 生产环境兜底强制只读，四道防线
+- **性能护栏**：环境级「禁止全模糊匹配」开关（默认关闭）——开启后 `LIKE '%关键字%'` 这类无法走索引的查询在执行前被拒，避免生产库全表扫描
 - **错误自愈**：猜列名/表名报错时自动附真实列清单或相近表候选，Agent 一轮改对，省无效往返
 - **元数据探索**：`db_schema` 一站式表清单/列/索引/外键/模糊搜索/列名反查，替代手写四方言 `information_schema` SQL
 - **故障友好**：网络不通 15 秒内快速失败并按项目提示"检查 VPN 或网络"，Agent 不再连环盲试白等
@@ -105,6 +106,7 @@ dotnet run --project src/McpDbTools.Server
           "connectionString": "Server=prod;Database=MyDb;User Id=readonly;Password=***;TrustServerCertificate=true;",
           "maxRows": 500,
           "commandTimeout": 120,
+          "blockFuzzyMatch": true,          // 禁止全模糊匹配（默认 false）
           "disabledKeywords": []
         }
       }
@@ -174,7 +176,7 @@ url = "http://127.0.0.1:61123/mcp"
 
 功能分八个页面：
 
-- **项目配置**（`#/projects`）：增删项目和环境，**key 创建后不可修改**；维护连接字符串、数据库类型、`maxRows`、`commandTimeout`、环境级并发/连接池参数与阻止关键字；项目级"需要 VPN"开关（连接失败提示分流，默认勾选）；内置测试连接（不落盘）。
+- **项目配置**（`#/projects`）：增删项目和环境，**key 创建后不可修改**；维护连接字符串、数据库类型、`maxRows`、`commandTimeout`、环境级并发/连接池参数与阻止关键字、与「禁止全模糊匹配」开关；项目级"需要 VPN"开关（连接失败提示分流，默认勾选）；内置测试连接（不落盘）。
 - **配置迁移**（`#/transfer`）：勾选项目导出配置 JSON，粘贴导入并预览四类变更（新增/更新/删除/跳过）与校验问题。
 - **全局关键字**（`#/keywords`）：维护只读池 / 写池全局默认与按类型追加的阻止关键字；展示代码内置固定关键字（只读，无法在页面修改）。
 - **审计日志**（`#/audit-log`）：按项目/环境/类型/状态/时间/SQL 关键词筛选，分页查看，长文本点击弹窗复制。纯只读。
@@ -244,6 +246,7 @@ Id	Name	CreatedAt
 | `ENVIRONMENT_REQUIRED`  | 未指定环境且无默认环境               |
 | `ENVIRONMENT_NOT_FOUND` | 环境不存在                           |
 | `SQL_BLOCKED`           | SQL 被安全守卫阻止                   |
+| `FUZZY_MATCH_BLOCKED`   | 环境开启「禁止全模糊匹配」，SQL 含首字符为通配符的 LIKE 或 INSTR / CHARINDEX 等包含匹配 |
 | `SQL_PARSE_ERROR`       | SQL 为空或无法识别首关键字           |
 | `RATE_LIMITED`          | 并发达上限，排队等待超时             |
 | `QUERY_CONNECT_TIMEOUT` | 建立连接超时（默认 15 秒内快速失败；消息按项目"需要 VPN"标记提示检查 VPN 或网络，并建议停止重试）|
@@ -320,6 +323,7 @@ Id	Name	CreatedAt
           "connectionString": "...",
           "maxRows": 1000,
           "commandTimeout": 120,
+          "blockFuzzyMatch": false,          // 可选，默认 false；开启后 db_query 拒绝全模糊匹配
           "maxConcurrency": 10,           // 可选，覆盖全局（<=0 回退全局）
           "maxPoolSize": 100,
           "connectTimeoutSeconds": 15,
@@ -344,6 +348,18 @@ Id	Name	CreatedAt
 最终阻止列表 = 全局 ∪ 按类型 ∪ 环境。全部转大写去重；下层只能追加，不能缩减上层。
 
 > **只读池 / 写池**：`defaultDisabledKeywords` 是只读环境（`allowWrite` 缺省或 `false`）的全局阻止关键字，覆盖 `DROP` / `DELETE` / `UPDATE` / `INSERT` 等所有写动词；`defaultWriteDisabledKeywords` 是写环境（`allowWrite=true` 且非生产）的全局阻止关键字，默认放开业务写（`INSERT` / `UPDATE` / `DELETE` / `CREATE` / `ALTER` / `DROP INDEX` / `MERGE` / `REPLACE` / `COMMENT ON`），保留结构删除、系统级、账号权限、动态 SQL 等高危项。同一环境按 `allowWrite` 开关二选一，由后端解析时按"`isProduction=true` 强制只读，否则看环境 `allowWrite`"自动选池；`defaultDisabledKeywordsByType` 与环境级 `disabledKeywords` 在两种环境下都按上述三层规则追加。
+
+### 禁止全模糊匹配（环境级）
+
+`databases.<项目>.environments.<环境>.blockFuzzyMatch`（默认 `false`）。开启后该环境的 `db_query` 在触达数据库前拒绝两类无法使用索引、必然全表扫描的写法，返回 `FUZZY_MATCH_BLOCKED`：
+
+- 首字符为通配符的 `LIKE`：`列 LIKE '%关键字%'`、`列 LIKE '%关键字'`、`列 LIKE '_关键字%'`（含 `NOT LIKE`、`ILIKE`、SQL Server 的 `N'…'`）
+- 字符串定位函数与数字比较：`CHARINDEX(…) > 0`、`INSTR(…) > 0`、`DBMS_LOB.INSTR(…) > 0`，`LOCATE` / `POSITION` / `STRPOS` / `PATINDEX` 同类写法
+
+判据是"索引能否用上"，四类数据库一致：索引只看模式的**第一个字符是不是通配符**。`'关键字%'`（前缀匹配）和 `'a%b%'`（中间通配）仍可按前缀走索引，不受影响。写语句（`UPDATE` / `DELETE` 带 `LIKE '%…%'`）与 `dryRun` 同样被拒；`db_explain` 只出计划不执行，不受影响；系统视图、数据字典不豁免，查表名/列名请用 `db_schema`。
+
+> PostgreSQL 装有 `pg_trgm` 扩展并建了三元组索引时，`'%关键字%'` 可以走索引，这类环境不开启即可。
+> 该开关只拦"必然全扫"的写法，不是完整的慢查询防护：前缀很宽的 `'1%'`、列被函数包裹、无索引列上的等值条件仍可能扫表，兜底是查询超时。
 
 ### 并发与连接池
 

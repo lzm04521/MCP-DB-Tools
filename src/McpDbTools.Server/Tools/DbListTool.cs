@@ -35,11 +35,11 @@ public sealed class DbListTool
     /// json 返回：成功含 success/projects；PROJECT_NOT_FOUND 附 availableProjects，ENVIRONMENT_NOT_FOUND 附 environments。
     /// </summary>
     [McpServerTool(Name = "db_list")]
-    [Description("列出数据库项目与环境(按需加载)。不传参数→项目名索引(轻量，不含环境)；传 project→该项目全部环境详情；再传 environment→单环境详情。project/environment 不存在→PROJECT_NOT_FOUND/ENVIRONMENT_NOT_FOUND+可用列表。空白字符串等同未传。format 可选 text(缺省)/json。")]
+    [Description("列出数据库项目与环境，查其他工具要用的项目名和环境名。")]
     public Task<string> ListProjects(
-        string? project = null,
-        string? environment = null,
-        string? format = null,
+        [Description("项目名；不传则返回所有项目及其默认环境名")] string? project = null,
+        [Description("环境名，需先传 project；不传则返回该项目的全部环境")] string? environment = null,
+        [Description("返回格式，text（缺省）/json")] string? format = null,
         CancellationToken cancellationToken = default)
     {
         ResolvedConfig config = _configStore.GetResolved();

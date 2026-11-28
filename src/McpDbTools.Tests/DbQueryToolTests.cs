@@ -248,6 +248,63 @@ public class DbQueryToolTests : IDisposable
         }
     }
 
+    /// <summary>单行单列结果，定位三件套与 BuildToolWithSpyProvider 一致（text 状态行依赖）。</summary>
+    private static QueryResult OneRow()
+        => QueryResult.Ok("erp", "SqlServer", new List<string> { "c" }, new List<object?[]> { new object?[] { "x" } }, 1000, false, 1, "dev");
+
+    private const string FuzzyOn = """{"erp":{"defaultEnvironment":"dev","environments":{"dev":{"type":"sqlserver","connectionString":"cs","blockFuzzyMatch":true}}}}""";
+    private const string FuzzyOff = """{"erp":{"defaultEnvironment":"dev","environments":{"dev":{"type":"sqlserver","connectionString":"cs"}}}}""";
+
+    [Fact]
+    public async Task BlockFuzzyMatch_On_RejectsLeadingWildcardLike_BeforeReachingProvider()
+    {
+        var (tool, spy) = CreateToolWithStub(new StubProvider(OneRow(), DatabaseType.SqlServer), FuzzyOn);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT c FROM t WHERE c LIKE '%x%'");
+
+        Assert.StartsWith("FAIL FUZZY_MATCH_BLOCKED @erp/dev", text);
+        Assert.False(spy.ExecuteQueryCalled);
+    }
+
+    [Fact]
+    public async Task BlockFuzzyMatch_Off_LeadingWildcardLike_ReachesProvider()
+    {
+        // 默认关闭：存量环境行为不变
+        var (tool, spy) = CreateToolWithStub(new StubProvider(OneRow(), DatabaseType.SqlServer), FuzzyOff);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT c FROM t WHERE c LIKE '%x%'");
+
+        Assert.True(spy.ExecuteQueryCalled);
+        Assert.StartsWith("OK 1 rows @erp/dev", text);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BlockFuzzyMatch_On_RejectsWriteStatementWithLeadingWildcard(bool dryRun)
+    {
+        // 写语句同样扫表；dryRun 在拦截点之后，不能先返回 DRYRUN_UNSUPPORTED
+        string writeEnv = """{"erp":{"defaultEnvironment":"dev","environments":{"dev":{"type":"sqlserver","connectionString":"cs","allowWrite":true,"blockFuzzyMatch":true}}}}""";
+        var (tool, spy) = CreateToolWithStub(new StubProvider(OneRow(), DatabaseType.SqlServer), writeEnv);
+
+        string text = await tool.ExecuteQuery("erp", "UPDATE t SET a = 1 WHERE c LIKE '%x%'", dryRun: dryRun);
+
+        Assert.StartsWith("FAIL FUZZY_MATCH_BLOCKED @erp/dev", text);
+        Assert.False(spy.ExecuteQueryCalled);
+        Assert.False(spy.ExecuteNonQueryCalled);
+    }
+
+    [Fact]
+    public async Task BlockFuzzyMatch_On_SqlGuardRejection_TakesPrecedence()
+    {
+        var (tool, spy) = CreateToolWithStub(new StubProvider(OneRow(), DatabaseType.SqlServer), FuzzyOn);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT * FROM t; DROP TABLE t");
+
+        Assert.StartsWith("FAIL SQL_BLOCKED", text);
+        Assert.False(spy.ExecuteQueryCalled);
+    }
+
     [Fact]
     public async Task GuardFailure_ReturnsSqlBlocked()
     {

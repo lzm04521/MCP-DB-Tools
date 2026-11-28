@@ -45,13 +45,13 @@ public sealed class DbSchemaTool
     /// text 返回：首行状态行，每段 "# 段名 (行数)" + 列名行 + TSV 数据(\N=NULL)。
     /// </summary>
     [McpServerTool(Name = "db_schema")]
-    [Description("列出数据库元数据。project=项目名(必填)；environment 可选(缺省用项目 defaultEnvironment)；table 可选——不传返回表清单(schema/表名/注释/行数)，传标识符返回该表列/索引/外键三段，含 % 模糊搜表名；column 可选——按列名(可含%)反查含该列的表，与 table/sample 互斥；sample 可选(>0 附采样，需配合 table)。返回纯文本：首行状态+按 # 段名分块+列名+TSV。Oracle 对象名大写存储。可先用 db_list 查项目与环境。")]
+    [Description("查看数据库结构：表清单、某表的列/索引/外键、按列名反查表。查表结构用它，不必手写 information_schema 等系统视图查询。")]
     public async Task<string> GetSchema(
-        string project,
-        string? environment = null,
-        string? table = null,
-        string? column = null,
-        int? sample = null,
+        [Description("项目名，用 db_list 查")] string project,
+        [Description("环境名，缺省用项目默认环境")] string? environment = null,
+        [Description("表名，仅 SQL Server 可带 schema 前缀；不传返回表清单，含 % 为模糊搜表名")] string? table = null,
+        [Description("列名，可含 %；返回含该列的表")] string? column = null,
+        [Description("采样行数，附带该表前 N 行数据，需传精确的 table")] int? sample = null,
         CancellationToken cancellationToken = default)
     {
         // 审计耗时：覆盖分流后全部执行路径（元数据段 + 采样），工具层统一计时

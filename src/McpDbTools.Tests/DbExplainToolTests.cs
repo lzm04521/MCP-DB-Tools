@@ -60,6 +60,20 @@ public class DbExplainToolTests : IDisposable
     }
 
     [Fact]
+    public async Task LeadingWildcardLike_NotBlocked_EvenWhenBlockFuzzyMatchOn()
+    {
+        // db_explain 只出计划不执行，不经过「禁止全模糊匹配」守卫，保持可用于分析慢查询
+        var stub = new ExplainStubProvider(DatabaseType.MySql);
+        var tool = CreateTool(stub,
+            """{"erp":{"defaultEnvironment":"dev","environments":{"dev":{"type":"mysql","connectionString":"cs","blockFuzzyMatch":true}}}}""");
+
+        string text = await tool.Explain("erp", "SELECT * FROM t WHERE c LIKE '%x%'");
+
+        Assert.True(stub.ExplainCalled);
+        Assert.DoesNotContain("FUZZY_MATCH_BLOCKED", text);
+    }
+
+    [Fact]
     public async Task ReadStatement_CallsProviderExplain_AndReturnsPlanText()
     {
         var stub = new ExplainStubProvider(DatabaseType.MySql)

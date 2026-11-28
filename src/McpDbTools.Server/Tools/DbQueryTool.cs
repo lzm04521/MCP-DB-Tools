@@ -34,6 +34,7 @@ public sealed class DbQueryTool
     /// project 为项目名（对应 config.json 中 databases 配置）；
     /// environment 为环境名（如 dev/test/prod/xiqing-prod，可选；未传时使用项目 defaultEnvironment）；
     /// sql 为查询语句，只读环境仅允许只读操作；写环境（allowWrite=true，非生产）支持 DML/DDL 写操作，返回受影响行数（affectedRows）；
+    /// 环境开启 blockFuzzyMatch 时，首字符为通配符的 LIKE 与 INSTR / CHARINDEX 等包含匹配返回 FUZZY_MATCH_BLOCKED；
     /// limit 为可选的最大返回行数（仅对读语句生效）；
     /// format 为可选行编码三档：text（缺省，纯文本）/ tsv（JSON 壳 + rowset）/ json（JSON 壳 + rows 二维数组）。
     /// offset 为可选跳过行数（仅读语句生效；SQL Server/Oracle 要求 SQL 带 ORDER BY；
@@ -45,15 +46,15 @@ public sealed class DbQueryTool
     /// 可用 db_list 工具列出所有项目及其环境。
     /// </summary>
     [McpServerTool(Name = "db_query")]
-    [Description("在项目的指定环境执行 SQL。project=项目名(必填)；environment 可选(缺省用项目 defaultEnvironment)；sql 必填。limit/offset 可选(仅读语句分页；SQL Server/Oracle 需 ORDER BY；SQL 已带 LIMIT/OFFSET/FOR UPDATE 时不可用)；dryRun 可选(仅标准形态 UPDATE/DELETE 返回估算行数不执行，不可与 limit/offset 同用)；format 可选 text(缺省)/tsv/json。只读环境仅允许只读语句；写环境(allowWrite 且非生产)支持 DML/DDL。返回纯文本：首行状态(OK/FAIL+错误码)+列名+TSV 数据。先用 db_list 查项目与环境。")]
+    [Description("在指定项目环境执行 SQL 并返回结果。写环境可执行 DML/DDL，UPDATE/DELETE 可先用 dryRun 预估影响行数。")]
     public async Task<string> ExecuteQuery(
-        string project,
-        string sql,
-        string? environment = null,
-        int? limit = null,
-        string? format = null,
-        int? offset = null,
-        bool dryRun = false,
+        [Description("项目名，用 db_list 查")] string project,
+        [Description("单条 SQL 语句")] string sql,
+        [Description("环境名，缺省用项目默认环境")] string? environment = null,
+        [Description("最多返回行数（读语句）")] int? limit = null,
+        [Description("行编码格式，text（缺省）/tsv/json")] string? format = null,
+        [Description("跳过前 N 行（读语句）")] int? offset = null,
+        [Description("true 时只估算写语句的影响行数，不执行")] bool dryRun = false,
         CancellationToken cancellationToken = default)
     {
         // 0. 行编码格式三档（宽容解析：Trim+忽略大小写）：text=纯文本(缺省) / tsv=JSON壳+rowset / json=JSON壳+rows；其他值回落 text
@@ -100,6 +101,14 @@ public sealed class DbQueryTool
         {
             _audit.Log(MakeEntry(project, env, db.Type.ToString(), sql, 0, 0, false, guardResult.Reason));
             return QueryResult.Fail(project, db.Type.ToString(), guardResult.Reason, guardResult.ErrorCode, environment: env).Serialize(rowFormat);
+        }
+
+        // 4.2 扫表类模糊匹配（环境开关 blockFuzzyMatch，默认关）：性能保护规则，位于安全校验之后、dryRun 与分页改写之前，
+        //     写语句、dryRun、分页查询因此一并覆盖；db_explain 不经过此处，保持可用于分析慢查询
+        if (FuzzyMatchGuard.FindViolation(sql, db) is string fuzzyReason)
+        {
+            _audit.Log(MakeEntry(project, env, db.Type.ToString(), sql, 0, 0, false, fuzzyReason));
+            return QueryResult.Fail(project, db.Type.ToString(), fuzzyReason, "FUZZY_MATCH_BLOCKED", environment: env).Serialize(rowFormat);
         }
 
         // 4.4 dryRun：写语句影响行数预估——不执行写，变换为 COUNT 只读查询。

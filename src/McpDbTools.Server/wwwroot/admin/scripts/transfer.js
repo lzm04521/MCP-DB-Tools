@@ -32,6 +32,7 @@
     };
     if (e.isProduction) o.isProduction = true;
     if (e.allowWrite) o.allowWrite = true;
+    if (e.blockFuzzyMatch) o.blockFuzzyMatch = true;
     if (e.displayName) o.displayName = e.displayName;
     o.maxRows = e.maxRows;
     o.commandTimeout = e.commandTimeout;

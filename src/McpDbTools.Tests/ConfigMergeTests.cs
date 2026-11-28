@@ -720,4 +720,50 @@ public class ConfigMergeTests
         Assert.Contains("DROP TABLE", db.DisabledKeywords);
         Assert.DoesNotContain("TRUNCATE", db.DisabledKeywords); // 配置覆盖默认，不含 TRUNCATE
     }
+
+    [Fact]
+    public void BlockFuzzyMatch_PropagatesToResolvedDatabase()
+    {
+        var raw = new DatabasesConfig
+        {
+            Projects = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["p"] = new ProjectConfig
+                {
+                    Environments = new Dictionary<string, DatabaseConfig>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["prod"] = new DatabaseConfig { Type = DatabaseType.Oracle, ConnectionString = "cs", BlockFuzzyMatch = true }
+                    }
+                }
+            }
+        };
+
+        ResolvedDatabase db = ResolvedConfigBuilder.Build(raw).Projects["p"].Environments["prod"];
+
+        Assert.True(db.BlockFuzzyMatch);
+    }
+
+    [Fact]
+    public void BlockFuzzyMatch_DefaultsToFalse_WhenMissing()
+    {
+        // 存量 config.json 没有 blockFuzzyMatch 键 → 反序列化为 false
+        DatabaseConfig env = JsonSerializer.Deserialize<DatabaseConfig>("""{"type":"sqlserver","connectionString":"cs"}""")!;
+        var raw = new DatabasesConfig
+        {
+            Projects = new Dictionary<string, ProjectConfig>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["p"] = new ProjectConfig
+                {
+                    Environments = new Dictionary<string, DatabaseConfig>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["prod"] = env
+                    }
+                }
+            }
+        };
+
+        ResolvedDatabase db = ResolvedConfigBuilder.Build(raw).Projects["p"].Environments["prod"];
+
+        Assert.False(db.BlockFuzzyMatch);
+    }
 }

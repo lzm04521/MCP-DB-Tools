@@ -113,6 +113,13 @@ public sealed class SqlGuard : ISqlGuard
             "REPAIR_ALLOW_DATA_LOSS", "REPAIR_REBUILD", "REPAIR_FAST", "REPAIR"
         };
 
+    /// <summary>去注释 + 空白归一 + 转大写。SqlGuard 与 FuzzyMatchGuard 共用这一份预处理，保证两者看到的文本一致。</summary>
+    internal static string Normalize(string sql)
+    {
+        string cleaned = CommentPattern.Replace(sql, " ");
+        return WhitespacePattern.Replace(cleaned, " ").Trim().ToUpperInvariant();
+    }
+
     public SqlGuardResult Validate(string sql, ResolvedDatabase database)
     {
         if (string.IsNullOrWhiteSpace(sql))
@@ -121,8 +128,7 @@ public sealed class SqlGuard : ISqlGuard
         }
 
         // 1. 去注释 + 规范化
-        string cleaned = CommentPattern.Replace(sql, " ");
-        string normalized = WhitespacePattern.Replace(cleaned, " ").Trim().ToUpperInvariant();
+        string normalized = Normalize(sql);
 
         if (normalized.Length == 0)
         {

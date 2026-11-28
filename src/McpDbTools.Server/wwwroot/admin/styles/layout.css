@@ -175,10 +175,12 @@
   gap: 12px;
   align-items: start;
   min-width: 0;
+  /* 三个开关时空间不足：允许开关组整体换到下一行，避免环境 key 输入框被压缩到不可用宽度 */
+  flex-wrap: wrap;
 }
 
 .conn-header-primary > .field {
-  flex: 1 1 auto;
+  flex: 1 1 140px;
   min-width: 0;
 }
 

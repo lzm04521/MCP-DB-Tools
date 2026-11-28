@@ -798,6 +798,70 @@ public class AdminConfigServiceTests : IDisposable
         }
     }
 
+    [Fact]
+    public void GetConfig_ReflectsBlockFuzzyMatch_FromDisk()
+    {
+        var (store, service, _) = Create("""{"databases":{"erp":{"environments":{"prod":{"type":"sqlserver","connectionString":"Server=.;","maxRows":100,"commandTimeout":30,"blockFuzzyMatch":true}}}}}""");
+        using (store)
+        {
+            Assert.True(service.GetConfig().Projects.Single().Environments.Single().BlockFuzzyMatch);
+        }
+    }
+
+    [Fact]
+    public async Task SaveConfig_PersistsBlockFuzzyMatch_AndEchoesItBack()
+    {
+        var (store, service, configPath) = Create("{\"databases\":{}}");
+        using (store)
+        {
+            AdminSaveResult result = await service.SaveConfigAsync(new AdminConfigRequest
+            {
+                Projects = new List<AdminProjectDto>
+                {
+                    new()
+                    {
+                        Name = "erp",
+                        Environments = new List<AdminEnvironmentDto>
+                        {
+                            new()
+                            {
+                                Name = "prod",
+                                Type = "sqlserver",
+                                ConnectionString = "Server=.;",
+                                MaxRows = 100,
+                                CommandTimeout = 30,
+                                BlockFuzzyMatch = true
+                            }
+                        }
+                    }
+                }
+            }, CancellationToken.None);
+
+            Assert.True(result.Success);
+            Assert.True(result.Config!.Projects.Single().Environments.Single().BlockFuzzyMatch);
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(configPath));
+        Assert.True(doc.RootElement.GetProperty("databases").GetProperty("erp").GetProperty("environments").GetProperty("prod").GetProperty("blockFuzzyMatch").GetBoolean());
+    }
+
+    [Fact]
+    public async Task ImportApply_KeepsBlockFuzzyMatch()
+    {
+        var (store, service, configPath) = Create("{\"databases\":{}}");
+        using (store)
+        {
+            string imported = """{"erp":{"environments":{"prod":{"type":"sqlserver","connectionString":"Server=.;","maxRows":100,"commandTimeout":30,"blockFuzzyMatch":true}}}}""";
+
+            ImportApplyResult result = await service.ApplyImportAsync(imported, CancellationToken.None);
+
+            Assert.True(result.Success);
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(configPath));
+        Assert.True(doc.RootElement.GetProperty("databases").GetProperty("erp").GetProperty("environments").GetProperty("prod").GetProperty("blockFuzzyMatch").GetBoolean());
+    }
+
     // ============ 项目配置导入（环境级合并）============
 
     [Theory]

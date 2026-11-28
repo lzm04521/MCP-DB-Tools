@@ -39,11 +39,11 @@ public sealed class DbExplainTool
     /// Oracle 经 DBMS_XPLAN 输出(依赖 PLAN_TABLE)。不支持 EXPLAIN ANALYZE(会实际执行)。
     /// </summary>
     [McpServerTool(Name = "db_explain")]
-    [Description("查询执行计划(慢查询分析用)。project=项目名(必填)；sql 必填且仅只读语句(写语句返回 SQL_BLOCKED)；environment 可选(缺省用项目 defaultEnvironment)。返回计划行集(与 db_query 同构)。各方言输出形态不同：MySQL 传统 EXPLAIN 列 / PG 文本 / SQL Server SHOWPLAN_ALL(不实际执行) / Oracle DBMS_XPLAN。不支持 EXPLAIN ANALYZE。")]
+    [Description("查看只读 SQL 的执行计划，用于分析慢查询。")]
     public async Task<string> Explain(
-        string project,
-        string sql,
-        string? environment = null,
+        [Description("项目名，用 db_list 查")] string project,
+        [Description("要分析的 SQL 本身，不带 EXPLAIN 前缀")] string sql,
+        [Description("环境名，缺省用项目默认环境")] string? environment = null,
         CancellationToken cancellationToken = default)
     {
         // 1/2. 解析项目与环境（与 db_query 同一矩阵）

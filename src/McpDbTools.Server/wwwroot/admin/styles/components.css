@@ -1202,6 +1202,13 @@ input[readonly] {
   border: 1px solid rgba(5, 150, 105, 0.35);
 }
 
+/* 禁模糊：琥珀色（警示，与 .warning 同色系） */
+.env-badge--fuzzy {
+  background: rgba(154, 103, 0, 0.1);
+  color: var(--color-warning);
+  border: 1px solid rgba(154, 103, 0, 0.35);
+}
+
 /* ============ 配置迁移（transfer） ============ */
 
 /* 导出项目列表 */

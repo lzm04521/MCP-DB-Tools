@@ -166,8 +166,14 @@
                 请在修改连接字符串或执行写操作前，仔细核对目标环境与数据库。
               </div>
 
+              <div id="blockFuzzyMatchWarning" class="warning hidden" role="status">
+                当前环境已开启「禁止全模糊匹配」。db_query 将拒绝 LIKE '%关键字%' 这类首字符为通配符的查询，
+                以及 INSTR / CHARINDEX 等包含匹配——它们无法走索引，会全表扫描；LIKE '关键字%' 前缀匹配不受影响，
+                db_explain 不受限。
+              </div>
+
               <!-- 连接配置头部：与下方 env-params 三列网格同列模板对齐。
-                   第 1 列 = conn-header-primary（环境 key combobox + 两个开关横排）；
+                   第 1 列 = conn-header-primary（环境 key combobox + 三个开关竖排）；
                    显示名 label 横跨第 2、3 列。switch-group 用 grid +「选项」标题占位，
                    与左右 field/label 的「span 标题 + 控件」两行结构对齐，使 checkbox 与 input 同一水平线。 -->
               <div class="conn-header">
@@ -210,6 +216,10 @@
                       <label class="switch-row">
                         <input id="allowWrite" type="checkbox" />
                         <span>支持 DB 写</span>
+                      </label>
+                      <label class="switch-row">
+                        <input id="blockFuzzyMatch" type="checkbox" />
+                        <span>禁止全模糊匹配</span>
                       </label>
                     </div>
                   </div>
@@ -320,9 +330,9 @@
       'defaultEnvironment', 'requiresVpn', 'copyProjectBtn', 'deleteProjectBtn', 'addEnvironmentBtn',
       'environmentTabs', 'environmentEditor', 'deleteEnvironmentBtn',
       'testConnectionBtn', 'testConnectionResult',
-      'productionWarning', 'allowWriteWarning', 'environmentName', 'environmentNameHelp', 'environmentDisplayName',
+      'productionWarning', 'allowWriteWarning', 'blockFuzzyMatchWarning', 'environmentName', 'environmentNameHelp', 'environmentDisplayName',
       'environmentKeyToggle', 'environmentKeyList',
-      'databaseType', 'isProduction', 'allowWrite', 'maxRows', 'commandTimeout',
+      'databaseType', 'isProduction', 'allowWrite', 'blockFuzzyMatch', 'maxRows', 'commandTimeout',
       'maxConcurrency', 'maxPoolSize', 'connectTimeoutSeconds',
       'connectionString', 'disabledKeywords'
     ];
@@ -469,6 +479,9 @@
       if (env.allowWrite) {
         envBadges.push('<span class="env-badge env-badge--write">可写</span>');
       }
+      if (env.blockFuzzyMatch) {
+        envBadges.push('<span class="env-badge env-badge--fuzzy">禁模糊</span>');
+      }
       button.innerHTML = `<strong>${formatKeyLabel(env.name, env.displayName, '未命名环境')}${envBadges.length ? ' ' + envBadges.join('') : ''}</strong><span>${window.adminUi.escapeHtml(env.type)} · maxRows ${env.maxRows}</span>`;
       button.addEventListener('click', () => {
         syncFormToState();
@@ -497,6 +510,7 @@
     el.databaseType.value = env.type || 'sqlserver';
     el.isProduction.checked = Boolean(env.isProduction);
     el.allowWrite.checked = Boolean(env.allowWrite);
+    el.blockFuzzyMatch.checked = Boolean(env.blockFuzzyMatch);
     el.maxRows.value = env.maxRows || 1000;
     el.commandTimeout.value = env.commandTimeout || 120;
     el.maxConcurrency.value = env.maxConcurrency || '';
@@ -507,6 +521,7 @@
     el.disabledKeywords.value = (env.disabledKeywords || []).join(', ');
     // 互斥联动：初始化 allowWrite/isProduction 的 disabled 状态与 productionWarning 显隐
     applyMutexState();
+    applyBlockFuzzyMatchHint();
     // 切换到已存在环境时重置交互标记：用户尚未在新上下文里手动改过生产开关
     resetEnvInteractionMarks();
   }
@@ -531,6 +546,7 @@
       env.type = el.databaseType.value;
       env.isProduction = el.isProduction.checked;
       env.allowWrite = el.allowWrite.checked;
+      env.blockFuzzyMatch = el.blockFuzzyMatch.checked;
       env.maxRows = Number(el.maxRows.value);
       env.commandTimeout = Number(el.commandTimeout.value);
       // 0 表示未配置，后端 resolve 时回退全局默认
@@ -596,6 +612,7 @@
       displayName: preset?.displayName ?? null,
       isProduction: preset?.isProduction ?? false,
       allowWrite: false,
+      blockFuzzyMatch: false,
       type: 'sqlserver',
       connectionString: '',
       maxRows: 1000,
@@ -715,7 +732,7 @@
     [
       el.projectName, el.projectDisplayName, el.defaultEnvironment,
       el.environmentName, el.environmentDisplayName, el.databaseType,
-      el.isProduction, el.allowWrite, el.maxRows, el.commandTimeout,
+      el.isProduction, el.allowWrite, el.blockFuzzyMatch, el.maxRows, el.commandTimeout,
       el.maxConcurrency, el.maxPoolSize, el.connectTimeoutSeconds,
       el.connectionString, el.disabledKeywords
     ].forEach(input => input.addEventListener('change', syncFormToState));
@@ -742,6 +759,7 @@
       }
       applyMutexState();
     });
+    el.blockFuzzyMatch.addEventListener('change', applyBlockFuzzyMatchHint);
 
     el.addProjectBtn.addEventListener('click', addProject);
     el.addEnvironmentBtn.addEventListener('click', addEnvironment);
@@ -1122,6 +1140,11 @@
   function applyMutexState() {
     el.productionWarning.classList.toggle('hidden', !el.isProduction.checked);
     el.allowWriteWarning.classList.toggle('hidden', !el.allowWrite.checked);
+  }
+
+  /** 「禁止全模糊匹配」提示块显隐：勾选时展示范围说明。由 bindEnvironment 初始化与复选框 change 调用。 */
+  function applyBlockFuzzyMatchHint() {
+    el.blockFuzzyMatchWarning.classList.toggle('hidden', !el.blockFuzzyMatch.checked);
   }
 
   window.adminViews = window.adminViews || {};

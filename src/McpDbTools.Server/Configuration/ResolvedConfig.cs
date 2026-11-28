@@ -55,6 +55,9 @@ public sealed record ResolvedDatabase
     /// <summary>是否允许写操作。已应用 IsProduction 兜底（生产环境强制 false）。</summary>
     public required bool AllowWrite { get; init; }
 
+    /// <summary>是否禁止全模糊匹配（环境开关，默认 false）。由 DbQueryTool 在 SqlGuard 之后检查。</summary>
+    public required bool BlockFuzzyMatch { get; init; }
+
     /// <summary>
     /// 该项目是否需要 VPN 访问（项目级下发，存量配置默认 true）。
     /// 仅供连接失败提示文案分流（VPN / 网络不通），不影响执行行为。
@@ -178,6 +181,7 @@ public static class ResolvedConfigBuilder
                     Environment = envName,
                     IsProduction = db.IsProduction,
                     AllowWrite = allowWrite,
+                    BlockFuzzyMatch = db.BlockFuzzyMatch,
                     RequiresVpn = requiresVpn,
                     Type = db.Type,
                     ConnectionString = finalConnectionString,

@@ -18,6 +18,7 @@ public class QueryConcurrencyLimiterTests
             RequiresVpn = true,
             IsProduction = false,
             AllowWrite = false,
+            BlockFuzzyMatch = false,
             Type = DatabaseType.SqlServer,
             ConnectionString = "cs",
             DatabaseName = null,

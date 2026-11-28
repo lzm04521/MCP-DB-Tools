@@ -131,6 +131,10 @@ public sealed class AdminEnvironmentDto
     [JsonPropertyName("allowWrite")]
     public bool AllowWrite { get; init; }
 
+    /// <summary>禁止全模糊匹配（默认关闭）。开启后 db_query 拒绝首字符为通配符的 LIKE 与 INSTR/CHARINDEX 等包含匹配。</summary>
+    [JsonPropertyName("blockFuzzyMatch")]
+    public bool BlockFuzzyMatch { get; init; }
+
     [JsonPropertyName("type")]
     public string Type { get; init; } = "sqlserver";
 

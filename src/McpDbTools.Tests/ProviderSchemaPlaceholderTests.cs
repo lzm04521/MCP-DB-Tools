@@ -136,6 +136,7 @@ public class ProviderSchemaPlaceholderTests
         DatabaseName = null,
         IsProduction = true,
         AllowWrite = false,
+        BlockFuzzyMatch = false,
         MaxRows = 1000,
         CommandTimeout = 30,
         ReadCommandTimeout = 30,

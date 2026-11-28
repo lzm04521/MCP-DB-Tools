@@ -32,6 +32,14 @@ public sealed class DatabaseConfig
     [JsonPropertyName("allowWrite")]
     public bool AllowWrite { get; init; }
 
+    /// <summary>
+    /// 禁止全模糊匹配（默认 false）。开启后该环境的 db_query 拒绝首字符为通配符的 LIKE，
+    /// 以及 INSTR / CHARINDEX 等字符串定位函数与数字比较——这类写法无法使用索引、必然全表扫描。
+    /// 仅性能保护，与安全校验无关；与 IsProduction / AllowWrite 无互斥。
+    /// </summary>
+    [JsonPropertyName("blockFuzzyMatch")]
+    public bool BlockFuzzyMatch { get; init; }
+
     /// <summary>数据库类型</summary>
     [JsonPropertyName("type")]
     public DatabaseType Type { get; init; }
