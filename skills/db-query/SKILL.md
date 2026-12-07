@@ -117,9 +117,72 @@ PostgreSQL 标识符未加引号会折叠为小写；不区分大小写的模糊
 - **dryRun 预估**：`OK ~{N} affected (estimated) @项目/环境 (类型) {耗时}` 单行。
 - **失败**：`FAIL {错误码} @项目/环境: {错误消息}`（消息可能多行跟随）。db_query 猜列名/表名报错时，消息自动附相关表真实列清单（`表 X 列: ...`，已去重）或相近表（`相近表: ...`），直接据此改写 SQL，无需再查 schema。**连接类失败**（`QUERY_CONNECT_TIMEOUT`，15 秒内快速返回）消息按项目配置提示"疑似 VPN 未连接"或"疑似网络不通"，并明示**请停止重试**——收到即停手并告知用户检查网络/VPN，不要连续盲试（每次重试都白等）。**读查询超时**（`QUERY_TIMEOUT`，服务端硬上限默认 300 秒）——收到即停手：缩小时间范围/加等值过滤/分页，或先用 `db_explain` 看执行计划，不要原样重试。
 - **db_schema**：首行 `OK tables @项目/环境 (类型)`（表模式为 `table=名`，模糊搜为 `tables~模式`，列名反查为 `column=名`），其后每段以 `# 段名 (行数)` 起始 + 列名行 + TSV 数据。
-- **db_list**：项目索引每项目一行 `name (default env)`；环境详情每环境一行（`name→type→databaseName→prod=y|n→write=y|n→maxRows=N`，tab 分列）。
+- **db_list**：项目索引每项目一行 `name (default env)`；环境详情每环境两行——环境行（`name→type→databaseName→prod=y|n→write=y|n→maxRows=N`，tab 分列），其后一行两个空格缩进、以 `info` 开头（tab 分隔），为后台采集的库实际情况（字段与含义见下文「db_list 的 info 行」）；`采集中` 表示后台正在采集、稍后重新调用可取；`采集失败:原因` 表示该项不可用。
 
 结构化回退：db_query 传 `format="tsv"`（JSON 壳 + rowset）或 `format="json"`（JSON 壳 + rows 二维数组，需精确结构时用）；db_list 传 `format="json"`。db_schema/db_explain 不开放 format 参数。
+
+### db_list 的 info 行
+
+环境详情每个环境占两行：环境行（决策字段）之后是 info 行，固定两个空格缩进、`info` 后接 tab，内容是后台采集的库实际情况。字段顺序为 `ver`、`iso`、类型专属键、`ro`、`priv`、`cs`、`tz`；取不到的字段整体省略，不输出占位符。
+
+```
+myproj (default prod)
+prod	sqlserver	mydb	prod=y	write=n	maxRows=1000
+  info	ver=13.0.1601.5 iso=READ_COMMITTED rcsi=on snapshot=on ro=n priv=sysadmin cs=n tz=+08:00 @12-07
+```
+
+- `@MM-dd` 是采集日期；昨天的记录原样展示（日期仍是昨天），不附"刷新中"字样。
+- `采集中`：没有可展示的记录（从未采集，或连接串刚变更），后台正在采集，稍后重新调用可取。
+- `采集失败:类别 @MM-dd HH:mm`：该项暂不可用；类别为 `连接超时` / `连不上` / `无权限` / `采集超时` / `失败`。
+- 部分取到：已取到的字段照常输出，末尾追加 ` partial=组名:类别`，多个用逗号连接（如 ` partial=role:无权限,grants:无权限`），组名见下表。
+- json 档（`format="json"`）：环境对象多一个 `info`，字段同 text 档，另含 `status`（`ok` / `partial` / `failed` / `pending`）；非 `pending` 带 `collectedAt`（形如 `2026-12-07T14:00:18+08:00`），`failed` 带 `error`，`partial` 带 `partial` 字符串数组（每项为 `组名:类别`），`pending` 只有 `status`。项目索引（不传 `project`）不带 info；传 `project` 的三种环境详情响应（全环境、单环境、环境不存在时的兜底列表）行为一致。
+
+字段（四种库共通）：
+
+| 键 | 含义 | 取值 |
+|---|---|---|
+| `ver` | 数据库版本 | 原始版本串，如 `13.0.1601.5`、`8.0.28`、`19.0.0.0.0` |
+| `iso` | 会话事务隔离级别 | `READ_COMMITTED` / `READ_UNCOMMITTED` / `REPEATABLE_READ` / `SERIALIZABLE` / `SNAPSHOT` / `UNSPECIFIED`（统一大写、下划线；MySQL 的 `READ-COMMITTED` 归一为 `READ_COMMITTED`） |
+| `ro` | 库或会话是否只读 | `y` / `n` |
+| `priv` | 账号权限级别 | `normal` / `dba` / `sysadmin` |
+| `cs` | 字符串比较是否区分大小写 | `y` / `n` |
+| `tz` | 库服务器相对 UTC 的时区偏移 | `+08:00` |
+
+类型专属：
+
+| 库 | 键 | 含义 |
+|---|---|---|
+| SQL Server | `rcsi` | READ COMMITTED 是否走行版本：`on` 时不加共享行锁、不被业务写事务阻塞；`off` 时加 |
+| SQL Server | `snapshot` | 快照隔离是否开启，`on` / 其他原值小写 |
+| MySQL | `autocommit` | 会话自动提交，`1` / `0` |
+| MySQL | `mode` | 会话 `sql_mode` 原值 |
+| MySQL | `tblCase` | 表名是否区分大小写：`ci` / `cs` |
+| Oracle | `dbRole` | `PRIMARY` / `PHYSICAL_STANDBY` 等（空格换下划线） |
+| Oracle | `schema` | 当前默认 schema |
+| Oracle | `charset` | 数据库字符集 |
+| PostgreSQL | `inRecovery` | 是否只读副本，`t` / `f` |
+| PostgreSQL | `stmtTimeout` | 会话语句超时原值 |
+| PostgreSQL | `lockTimeout` | 会话锁等待超时原值 |
+
+`partial` 中的组名（据此判断缺的是哪些字段）：
+
+| 库 | 组 | 必需性 | 提供的字段 |
+|---|---|---|---|
+| SQL Server | `core` | 必需 | 全部 |
+| MySQL | `core` | 必需 | `ver` `ro` `autocommit` `mode` `tblCase` `cs` `tz` |
+| MySQL | `iso` | 可选 | `iso` |
+| MySQL | `grants` | 可选 | `priv` |
+| Oracle | `core` | 必需 | `schema` `tz`，以及 `priv` 判定中的 `is_dba` |
+| Oracle | `role` | 可选 | `dbRole`，参与 `ro` 判定 |
+| Oracle | `instance` | 可选 | `ver` `ro` |
+| Oracle | `grants` | 可选 | `priv` `charset` |
+| PostgreSQL | `core` | 必需 | 全部 |
+
+判断提示（只给事实，不下结论）：
+
+- `rcsi=on` 时 READ COMMITTED 的 SELECT 不加共享行锁，与业务写事务不互相等待；`off` 时会。
+- MySQL 的普通 SELECT 是否加锁由 `iso` 与 `autocommit` 共同决定。
+- Oracle 与 PostgreSQL 的普通 SELECT 不与 INSERT/UPDATE/DELETE 互等锁，是引擎常量。
 
 ## 写影响预估（dryRun）
 

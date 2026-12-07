@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using McpDbTools.Server.Configuration;
+using McpDbTools.Server.Database;
 using ModelContextProtocol.Server;
 
 namespace McpDbTools.Server.Tools;
@@ -18,10 +19,12 @@ namespace McpDbTools.Server.Tools;
 public sealed class DbListTool
 {
     private readonly ConfigStore _configStore;
+    private readonly EnvironmentInfoService _environmentInfo;
 
-    public DbListTool(ConfigStore configStore)
+    public DbListTool(ConfigStore configStore, EnvironmentInfoService environmentInfo)
     {
         _configStore = configStore;
+        _environmentInfo = environmentInfo;
     }
 
     /// <summary>
@@ -30,9 +33,12 @@ public sealed class DbListTool
     /// 同时传 environment 则返回单环境详情。
     /// environment 可选：配合 project 使用，单独传(不传 project)无意义。
     /// format 可选：text(缺省,纯文本)/json(JSON 结构)。空白字符串等同未传。
-    /// text 返回：项目索引每项目一行 "name (default env)"；环境详情每环境一行
-    /// "name	type	databaseName	prod=y|n	write=y|n	maxRows=N"（tab 分列）；错误为 "FAIL 错误码: 消息"单行。
-    /// json 返回：成功含 success/projects；PROJECT_NOT_FOUND 附 availableProjects，ENVIRONMENT_NOT_FOUND 附 environments。
+    /// text 返回：项目索引每项目一行 "name (default env)"；环境详情每环境两行——环境行
+    /// "name	type	databaseName	prod=y|n	write=y|n	maxRows=N"，其后 info 行为后台采集的库实际情况
+    /// （"采集中" / "键=值 ... @MM-dd" / 末尾追加 " partial=组名:类别,..." / "采集失败:原因 @MM-dd HH:mm"）；
+    /// tab 分列；错误为 "FAIL 错误码: 消息"单行。
+    /// json 返回：成功含 success/projects（环境对象带 info）；PROJECT_NOT_FOUND 附 availableProjects，
+    /// ENVIRONMENT_NOT_FOUND 附 environments。
     /// </summary>
     [McpServerTool(Name = "db_list")]
     [Description("列出数据库项目与环境，查其他工具要用的项目名和环境名。")]
@@ -77,26 +83,40 @@ public sealed class DbListTool
         // 行为 2/3：不传 environment → 该项目全环境详情
         if (!hasEnvironment)
         {
+            Dictionary<string, EnvironmentInfoView> infos = GetInfos(proj, proj.Environments.Values);
             return Task.FromResult(asJson
-                ? ProjectListBuilder.SerializeSuccess(new List<object> { ProjectListBuilder.BuildProjectWithEnvironments(projPair) })
-                : ProjectListBuilder.BuildProjectEnvironmentsText(projPair));
+                ? ProjectListBuilder.SerializeSuccess(new List<object> { ProjectListBuilder.BuildProjectWithEnvironments(projPair, infos) })
+                : ProjectListBuilder.BuildProjectEnvironmentsText(projPair, infos));
         }
 
         // 传了 environment：校验是否存在
-        if (!proj.Environments.TryGetValue(environment!, out ResolvedDatabase? _))
+        if (!proj.Environments.TryGetValue(environment!, out ResolvedDatabase? db))
         {
-            // 行为 4：environment 不存在 → ENVIRONMENT_NOT_FOUND + 该项目全环境详情
+            // 行为 4：environment 不存在 → ENVIRONMENT_NOT_FOUND + 该项目全环境详情。
+            // text 档只返回 FAIL 单行、不渲染任何环境，不能为整个项目发起后台采集，所以视图只在 json 分支取
             string available = string.Join(", ", proj.Environments.Keys);
             string error = $"环境不存在: {environment}。项目 {project} 可用环境: {available}";
             return Task.FromResult(asJson
                 ? ProjectListBuilder.SerializeFail("ENVIRONMENT_NOT_FOUND", error,
-                    new { environments = ProjectListBuilder.BuildEnvironmentDetails(proj) })
+                    new { environments = ProjectListBuilder.BuildEnvironmentDetails(proj, GetInfos(proj, proj.Environments.Values)) })
                 : ProjectListBuilder.SerializeFailText("ENVIRONMENT_NOT_FOUND", error));
         }
 
         // 行为 3：project + environment 均存在 → 单环境详情
+        Dictionary<string, EnvironmentInfoView> singleInfos = GetInfos(proj, new[] { db });
         return Task.FromResult(asJson
-            ? ProjectListBuilder.SerializeSuccess(new List<object> { ProjectListBuilder.BuildSingleEnvironment(projPair, environment!) })
-            : ProjectListBuilder.BuildProjectEnvironmentsText(projPair, environment!));
+            ? ProjectListBuilder.SerializeSuccess(new List<object> { ProjectListBuilder.BuildSingleEnvironment(projPair, environment!, singleInfos) })
+            : ProjectListBuilder.BuildProjectEnvironmentsText(projPair, singleInfos, environment!));
     }
+
+    /// <summary>
+    /// 对本次要渲染的环境各取一次视图。<see cref="EnvironmentInfoService.Get"/> 立即返回，
+    /// 记录需要刷新时只在后台采集，请求路径不等待；键用配置里的规范环境键。
+    /// </summary>
+    private Dictionary<string, EnvironmentInfoView> GetInfos(
+        ResolvedProject proj, IEnumerable<ResolvedDatabase> environments)
+        => environments.ToDictionary(
+            db => db.Environment,
+            db => _environmentInfo.Get(proj.ProjectName, db.Environment, db),
+            StringComparer.Ordinal);
 }

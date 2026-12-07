@@ -209,7 +209,7 @@ url = "http://127.0.0.1:61123/mcp"
 | 传（存在） | 传（不存在）| `FAIL ENVIRONMENT_NOT_FOUND` + 可用环境列表（json 档附该项目全环境 `environments`） |
 | 传（不存在）| 任意        | `FAIL PROJECT_NOT_FOUND` + 可用项目列表（json 档附 `availableProjects`） |
 
-环境详情每环境一行（tab 分列）：`name  type  databaseName  prod=y|n  write=y|n  maxRows=N`，六个决策字段便于 Agent 按库类型组织 SQL、在生产环境谨慎操作。传错时错误文案直接附可用项目或环境列表，可据此重试。
+环境详情每个环境输出两行：第一行 tab 分列，`name  type  databaseName  prod=y|n  write=y|n  maxRows=N`，六个决策字段便于 Agent 按库类型组织 SQL、在生产环境谨慎操作；第二行 `info`（两个空格缩进，`info` 后接 tab）是后台采集的库实际情况（隔离级别、RCSI、只读、账号权限、大小写、时区等），`采集中` 表示尚未采集完成，`采集失败:原因` 表示该项不可用。传错时错误文案直接附可用项目或环境列表，可据此重试。
 
 ### db_query
 
@@ -431,7 +431,7 @@ src/McpDbTools.Server/
 ├── Admin/             # Admin API、配置读写、测试连接、备份管理、全局设置
 ├── Audit/             # 审计日志（SQLite + Channel 异步串行写入）
 ├── Configuration/     # 配置模型、热重载、三层关键字合并、连接串拼接、DataDirectoryResolver 数据目录解析
-├── Database/          # 四种数据库 provider + 工厂 + 每环境并发限流器
+├── Database/          # 四种数据库 provider + 工厂 + 每环境并发限流器 + 环境实际信息后台采集（env-info.json）
 ├── Maintenance/       # 运维清理后台服务（审计日志/备份自动清理）
 ├── Hosting/           # TrayHost 托盘宿主、RunningState、RestartHelper（改端口延迟重启）
 ├── Logging/           # FileLoggerProvider（托盘无控制台时文件日志）
@@ -464,6 +464,7 @@ Velopack 安装版：程序与用户数据物理分离，应用更新（增量 d
 %ProgramData%\McpDbTools\                  # 用户数据目录（跨版本、跨用户共享，更新不丢）
 ├── config.json                           # 配置
 ├── audit.db                              # 审计日志（首次写入自动创建）
+├── env-info.json                         # 环境实际信息（版本/隔离级别等，每天采集一次；可再生缓存）
 ├── logs\app-yyyyMMdd.txt                 # 托盘应用文件日志
 └── backups\                              # 配置备份（保存自动生成）
 ```

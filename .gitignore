@@ -77,6 +77,9 @@ audit.log*
 # 运行时生成的配置备份目录（Admin UI 每次保存自动产生）
 src/McpDbTools.Server/backups/
 
+# 环境实际信息采集记录（用源码目录 config.json 起 Debug 实例时落在源码目录）
+src/McpDbTools.Server/env-info.json
+
 # 本地配置与密钥文件
 .env
 .env.*

@@ -58,6 +58,12 @@ public sealed class ConfigStore : IDisposable
     /// <summary>获取当前配置快照。调用方持有引用期间不受热重载影响。</summary>
     public DatabasesConfig Current => _current;
 
+    /// <summary>
+    /// 热重载成功、内存快照替换后触发。
+    /// 回调可能运行在定时器线程上，订阅方抛出的异常由 <see cref="ConfigStore"/> 捕获并记 Error 日志。
+    /// </summary>
+    public event Action? Reloaded;
+
     /// <summary>加载配置并合并三层阻止关键字，返回不可变快照。</summary>
     public ResolvedConfig GetResolved() => ResolvedConfigBuilder.Build(_current);
 
@@ -92,6 +98,16 @@ public sealed class ConfigStore : IDisposable
             // 原子替换：赋值引用是原子的，旧查询仍持有旧引用
             _current = fresh;
             _logger.LogInformation("配置已热重载: 项目数 {Count}", fresh.Projects.Count);
+
+            // 通知订阅方；订阅方异常不得让已成功的重载表现为失败
+            try
+            {
+                Reloaded?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "配置重载事件处理异常");
+            }
         }
         catch (Exception ex)
         {

@@ -452,6 +452,8 @@ static void ConfigureBusinessServices(IServiceCollection services, IConfiguratio
     // 审计计数器（AuditLogger 依赖）：持久化总数 + 按本地日，对账用
     services.AddSingleton<AuditCounter>();
     services.AddSingleton<AuditLogger>();
+    // 环境实际信息采集：db_list 取用时只读记录并立即返回，记录过期时在后台采集
+    services.AddSingleton<EnvironmentInfoService>();
     services.AddSingleton<DbQueryTool>();
     services.AddSingleton<DbListTool>();
     services.AddSingleton<DbSchemaTool>();
