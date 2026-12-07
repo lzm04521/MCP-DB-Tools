@@ -1,5 +1,5 @@
 /* 关于视图（SPA 视图模块，只读）。
-   负责：当前版本展示 + 应用更新（自系统设置页迁来并重做为一键流）。
+   负责：项目信息（开源项目简介 + 仓库链接）+ 当前版本展示 + 应用更新（自系统设置页迁来并重做为一键流）。
    数据流：
      - GET /admin/api/update/status（currentVersion + 缓存检查结果含 checkedAtUtc）→ 版本行 + 检查按钮初始态
        （hint 显示上次检查时间，可辨"已是最新"是实时结果还是最多 1 小时前的缓存）
@@ -7,6 +7,7 @@
        检查失败时结果区显示红色"检查失败"徽章，不保留上次成功的徽章误导
      - 一键更新：POST /download（期间 500ms 轮询 /status 刷新进度条）→ 下载完成自动 POST /apply
        （Velopack 接管重启；轮询 /version 直到版本变化自动刷新页面），无"下载完等手动安装"中间态
+   项目信息卡片为纯静态模板：仓库主页是产品事实，写死在此；不取可配置的更新源 UpdateGithubRepo（运维改更新源不影响主页链接）。
    版本显示统一 v 前缀且只加一次（后端 /version 与 targetVersion 均不带 v）。
    更新说明（Notes）只经 textContent 写入空 <pre>，不拼 innerHTML（零注入面）。
    只读视图：无 save/saveLabel（顶栏保存按钮自动隐藏）；onLeave 停进度轮询。
@@ -24,6 +25,15 @@
   function template() {
     return `
       <div class="shell single settings-shell">
+        <section class="card settings-card">
+          <div class="card-title"><div><h2>项目信息<span class="eyebrow">Open Source</span></h2></div></div>
+          <p class="muted">为支持 MCP（Model Context Protocol）的 AI 助手（Claude Code、Codex 等）提供安全数据库访问的本机工具，支持 SQL Server、MySQL、Oracle、PostgreSQL。</p>
+          <div class="about-row">
+            <a class="button secondary" href="https://github.com/lzm04521/MCP-DB-Tools" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>点 Star</a>
+            <span class="pill pill--muted">开源 · MIT</span>
+          </div>
+        </section>
+
         <section class="card settings-card">
           <div class="card-title"><div><h2>应用更新<span class="eyebrow">Update</span></h2></div></div>
           <div class="about-row">

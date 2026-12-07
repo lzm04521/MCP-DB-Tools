@@ -151,8 +151,8 @@
 }
 
 /* ============ 按钮 ============ */
-.button,
-a.button {
+/* 不并列 a.button：它的优先级高于 .primary/.secondary 等变体类，会压掉变体的边框色 */
+.button {
   min-height: 32px;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
@@ -184,6 +184,14 @@ textarea:focus-visible {
    （关于页一键更新按钮按状态显隐依赖此规则） */
 .button[hidden] {
   display: none;
+}
+
+/* 按钮内图标（关于页"点 Star"链接的星标）：固定尺寸，不随按钮压缩，与文字留间距 */
+.button svg {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  margin-right: 6px;
 }
 
 .primary {
@@ -1061,6 +1069,10 @@ input[readonly] {
   }
   .about-row__label {
     min-width: 0;
+  }
+  /* 堆叠后徽章保持内容宽度，不随行拉伸成整行灰条 */
+  .about-row > .pill {
+    align-self: flex-start;
   }
   .manual-cleanup {
     flex-direction: column;
