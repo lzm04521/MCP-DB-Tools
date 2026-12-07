@@ -136,6 +136,11 @@
     idleTimer = setTimeout(async () => {
       idleTimer = 0;
       const view = current;
+      // 有弹窗打开时不弹闲置提示：否则「有未保存的修改」会盖在弹窗上，选「不保存」还会在弹窗底下重渲染页面
+      if (document.querySelector('dialog[open]')) {
+        scheduleIdlePrompt();
+        return;
+      }
       if (!view || typeof view.isDirty !== 'function' || !view.isDirty()) {
         scheduleIdlePrompt();
         return;

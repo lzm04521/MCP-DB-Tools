@@ -292,18 +292,24 @@
                 </label>
               </div>
 
-              <label class="full">
-                <span>连接字符串 *</span>
+              <!-- 「表单编辑」按钮放在 label 外面：label 里一旦出现别的可关联控件（按钮），原文框就失去了自己的标签，
+                   点标题文字也会变成触发按钮。这里用 for 显式关联原文框。 -->
+              <div class="full conn-string-field">
+                <div class="label-action-row">
+                  <label for="connectionString">连接字符串 *</label>
+                  <button id="connectionFormBtn" type="button" class="button ghost">表单编辑</button>
+                </div>
                 <textarea
                   id="connectionString"
                   rows="4"
                   spellcheck="false"
+                  aria-describedby="connectionHelp"
                 ></textarea>
                 <small id="connectionHelp"
                   >本机 Admin
                   页面会直接加载完整连接字符串，编辑时请注意避免截图或共享。</small
                 >
-              </label>
+              </div>
 
               <label class="full">
                 <span>阻止关键字</span>
@@ -334,7 +340,7 @@
       'environmentKeyToggle', 'environmentKeyList',
       'databaseType', 'isProduction', 'allowWrite', 'blockFuzzyMatch', 'maxRows', 'commandTimeout',
       'maxConcurrency', 'maxPoolSize', 'connectTimeoutSeconds',
-      'connectionString', 'disabledKeywords'
+      'connectionString', 'disabledKeywords', 'connectionFormBtn'
     ];
     const refs = { addProjectBtn: root.getElementById('addProjectBtn') };
     for (const id of ids) {
@@ -767,6 +773,7 @@
     el.deleteProjectBtn.addEventListener('click', deleteProject);
     el.deleteEnvironmentBtn.addEventListener('click', deleteEnvironment);
     el.testConnectionBtn.addEventListener('click', testConnection);
+    el.connectionFormBtn.addEventListener('click', openConnectionForm);
   }
 
   /** 测试当前编辑框里的连接（用未保存的值即时验证）。 */
@@ -809,6 +816,28 @@
     } finally {
       el.testConnectionBtn.disabled = false;
     }
+  }
+
+  /** 打开连接字符串表单弹窗；确定且有变化时把生成的串写回原文框（change 监听会同步到 state）。 */
+  async function openConnectionForm() {
+    syncFormToState();
+    // 记住打开时的项目与环境：弹窗是模态的，但页面数据仍可能在底下被回滚并重新渲染编辑区
+    const projectKey = activeProject()?.name;
+    const environmentKey = activeEnvironment()?.name;
+    const applied = await window.adminConnectionForm.open({
+      databaseType: el.databaseType.value,
+      connectionString: el.connectionString.value
+    });
+    if (applied === null) {
+      return;
+    }
+    // 编辑区已被重新绑定到别的项目 / 环境：不写回，避免把串写到别的环境
+    if (activeProject()?.name !== projectKey || activeEnvironment()?.name !== environmentKey) {
+      window.adminUi.showToast('页面配置已变化，连接串未写回，请重新打开表单编辑', true);
+      return;
+    }
+    el.connectionString.value = applied;
+    el.connectionString.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
   /**

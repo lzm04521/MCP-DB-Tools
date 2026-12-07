@@ -36,6 +36,7 @@ static async Task RunAsync(string[] args, int adminPort)
     ConfigureLogging(builder.Logging);
     ConfigureBusinessServices(builder.Services, builder.Configuration);
     builder.Services.AddSingleton<AdminConfigService>();
+    builder.Services.AddSingleton<ConnectionStringFormService>();
     // 系统设置页依赖：自启动注册表读写、Claude MCP 注册、运行时端口状态
     builder.Services.AddSingleton<AutostartService>();
     builder.Services.AddSingleton<ClaudeMcpRegistrar>();
@@ -346,6 +347,26 @@ static async Task RunAsync(string[] args, int adminPort)
     // 测试连接：用入参连接串即时测试，不落盘、不影响当前配置
     api.MapPost("/test-connection", async (TestConnectionRequest request, AdminConfigService service, CancellationToken cancellationToken) =>
         Results.Ok(await service.TestConnectionAsync(request, cancellationToken)));
+
+    // 连接字符串表单弹窗：按类型把串拆成字段 / 把字段拼回串，只做转换、不落盘。
+    // 拆开失败用 200 + parseError 表达；拼回时被驱动拒绝（关键字不支持、值非法）转 400 + 驱动原始消息。
+    api.MapPost("/connection-string/parse", (ConnectionFormParseRequest request, ConnectionStringFormService service) =>
+        Results.Ok(service.Parse(request.DatabaseType, request.ConnectionString)));
+
+    api.MapPost("/connection-string/build", (ConnectionFormBuildRequest request, ConnectionStringFormService service) =>
+    {
+        try
+        {
+            return Results.Ok(new ConnectionFormBuildResponse
+            {
+                ConnectionString = service.Build(request.DatabaseType, request.Values, request.Others)
+            });
+        }
+        catch (Exception ex)
+        {
+            return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status400BadRequest);
+        }
+    });
 
     // 备份管理：列表 / 下载 / 恢复 / 删除
     api.MapGet("/backups", (AdminConfigService service) => Results.Ok(service.ListBackups()));

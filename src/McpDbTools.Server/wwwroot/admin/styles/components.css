@@ -1339,3 +1339,116 @@ input[readonly] {
 .report-errors ul {
   color: var(--color-foreground);
 }
+
+/* ============ 连接字符串表单弹窗 ============ */
+.conn-form-dialog {
+  width: min(760px, calc(100vw - 32px));
+  max-height: calc(100dvh - 64px);
+  overflow-y: auto; /* 内容超高时弹窗自身纵向滚动（<dialog> 默认 display 为 block，不必像 .sql-dialog 那样用 flex） */
+  padding: 0; /* 内边距挪到 .dialog-body 上：弹窗是滚动区，自带下内边距的话吸底操作栏下方会露出一条滚动内容 */
+}
+
+.conn-form-dialog .dialog-body {
+  display: grid;
+  gap: 16px;
+  padding: 20px 20px 0;
+}
+
+/* 内容超高、弹窗自己滚动时，底部操作栏吸底：不滚动也能点到「取消 / 确定」；
+   「测试连接 / 取消 / 确定」靠右成组（覆盖 .dialog-actions 的两端对齐） */
+.conn-form-dialog .dialog-actions {
+  position: sticky;
+  bottom: 0;
+  justify-content: flex-end;
+  background: var(--color-surface);
+  padding: 12px 0 20px; /* 下内边距放在这里（弹窗自身不再有内边距），吸底时栏与弹窗下沿齐平 */
+  box-shadow: 0 -1px 0 var(--color-border); /* 上沿分隔线：内容从栏下滚过时有清晰的截断边界 */
+}
+
+.conn-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 640px) {
+  .conn-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* 密码框与「显示」同行：输入框占满剩余宽度，按钮不收缩 */
+.conn-form-password {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.conn-form-password input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.conn-form-reveal {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 4px 10px;
+}
+
+.conn-form-others summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.conn-form-others-table {
+  width: 100%;
+  margin-top: 10px;
+  border-collapse: collapse;
+}
+
+.conn-form-others-table th {
+  text-align: left;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-subtle);
+}
+
+.conn-form-others-table th,
+.conn-form-others-table td {
+  padding: 6px 8px;
+  word-break: break-all;
+}
+
+/* 其他参数行：关键字与值各占一个输入框，操作列不换行 */
+.conn-form-others-table td {
+  padding: 4px 6px;
+}
+
+.conn-form-others-table td:last-child {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.conn-form-others > .button {
+  margin-top: 10px;
+}
+
+/* 连接字符串字段：标题行 + 原文框 + 帮助文案纵向排列（代替原先包裹整个字段的 label，间距与 label 一致） */
+.conn-string-field {
+  display: grid;
+  gap: 8px;
+}
+
+/* 字段标题行：标题在左、按钮在右；行内按钮比常规按钮矮 */
+.label-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.label-action-row .button {
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: 13px;
+}
