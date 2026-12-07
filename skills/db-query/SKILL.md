@@ -12,7 +12,7 @@ description: >
   回滚备份、执行后数量对账、对账通过才可报完成）；性能计数器列名特例；审批人/单据快照类 SQL 的范围确认。
   触发词：查数据库、连库、查表结构、查列、查索引、查 schema、写 SQL、拼 SQL、分页、执行计划、
   慢查询、SQL 很慢、explain、影响行数、预估、dryRun、采样、表清单、元数据、加索引、生产库、
-  生产变更、批量 UPDATE、批量 DELETE、四件套、回滚备份、数量对账、BLHProd、SQL Server、NOLOCK、
+  生产变更、批量 UPDATE、批量 DELETE、四件套、回滚备份、数量对账、SQL Server、NOLOCK、
   MySQL、Oracle、PostgreSQL、性能计数器、审批人快照、单据快照、db_list、db_query、db_schema、
   db_explain、db-tools；
   以及"用 DB Prod/Test/UAT/Dev 环境验证"、"DB Prod 环境"、"Prod 环境"、"去数据库验证/确认"、
@@ -42,7 +42,7 @@ description: >
 - **写前验 schema**：写业务 SQL 前强制 schema 验证——优先 `db_schema(project, table=...)` 查列（方言无关），避免列名错误。
 - **写前预估影响**：写环境执行 UPDATE/DELETE 前先 `db_query(..., dryRun=true)` 预估影响行数，超过预期先缩小 WHERE 范围。
 - **写前定范围**：写审批人/单据快照类 SQL 前，先确认范围是"仅更新已有单据快照"还是"含设置表"，避免越界改设置表。
-- **生产变更四件套**：可写 Prod 环境（如 BLHProd）执行索引创建/清理、批量 UPDATE/DELETE 等变更时强制——① 执行前预检查：阻塞会话、后台作业依赖（如 HangFire）逐一排除；② 脚本必须附带回滚备份：被删索引保留完整定义；③ 执行后数量对账：created/dropped/affected 与计划完全一致，不一致立即报告并给出补救 SQL；④ 对账通过才可报完成。
+- **生产变更四件套**：可写 Prod 环境执行索引创建/清理、批量 UPDATE/DELETE 等变更时强制——① 执行前预检查：阻塞会话、后台作业依赖（如 HangFire）逐一排除；② 脚本必须附带回滚备份：被删索引保留完整定义；③ 执行后数量对账：created/dropped/affected 与计划完全一致，不一致立即报告并给出补救 SQL；④ 对账通过才可报完成。
 - **全模糊按环境受限**：环境开启「禁止全模糊匹配」时，`db_query` 对首字符为通配符的 LIKE（`'%x%'`、`'%x'`、`'_x%'`）及 `INSTR` / `CHARINDEX` / `DBMS_LOB.INSTR(...) > 0` 等包含匹配返回 `FUZZY_MATCH_BLOCKED`——这类写法无法走索引，会全表扫描。收到后改用前缀匹配 `'x%'`、等值或范围条件，或先缩小时间范围；查表名/列名/注释改用 `db_schema`。不要换用其它包含匹配写法绕过。中间通配 `'x%y%'` 不受限（与 `'x%'` 走同一索引范围）；`db_explain` 不受限。
 
 ## 四 DBMS 语法速查
