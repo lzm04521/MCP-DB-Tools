@@ -151,6 +151,13 @@ public sealed class AuditCounter
         }
     }
 
+    /// <summary>
+    /// 读取前对齐：内存 key 落后于当前本地日时切换今日计数。
+    /// <para>跨日切换原本只在 <see cref="Increment"/> 触发；进程跨 0 点存活且当日尚无查询时，
+    /// 顶栏会把昨日计数与今日落盘并排比较。key 已一致时无 IO。</para>
+    /// </summary>
+    public void EnsureToday() => EnsureToday(DateTime.Today.ToString("yyyy-MM-dd"));
+
     /// <summary>跨日时重置内存今日 key 与今日计数（从持久化表读今日行）。</summary>
     private void EnsureToday(string dateKey)
     {

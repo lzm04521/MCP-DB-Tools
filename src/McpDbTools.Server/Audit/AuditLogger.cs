@@ -282,13 +282,18 @@ public sealed class AuditLogger : IAsyncDisposable, IDisposable
     }
 
     /// <summary>拼装计数器对账载荷：内存计数器（总数/当日）+ 今日落盘 COUNT。</summary>
-    private AuditCounters BuildCounters(SqliteConnection connection) => new()
+    private AuditCounters BuildCounters(SqliteConnection connection)
     {
-        TotalCounter = _counter.TotalCurrent,
-        TodayCounter = _counter.TodayCount,
-        TodayPersisted = CountTodayLocal(connection),
-        TodayDateKey = _counter.TodayDateKey
-    };
+        // 跨 0 点后无人查询时 Increment 不会触发切换：读取前对齐，否则"今日"显示的是昨日计数
+        _counter.EnsureToday();
+        return new AuditCounters
+        {
+            TotalCounter = _counter.TotalCurrent,
+            TodayCounter = _counter.TodayCount,
+            TodayPersisted = CountTodayLocal(connection),
+            TodayDateKey = _counter.TodayDateKey
+        };
+    }
 
     /// <summary>构造 WHERE 子句、参数列表，并返回总记录数。</summary>
     private (string Sql, IReadOnlyList<SqliteParameter> Parameters, long Total) BuildWhere(AuditLogQuery query)

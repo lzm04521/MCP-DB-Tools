@@ -599,6 +599,47 @@ public class AuditLoggerTests : IDisposable
     }
 
     [Fact]
+    public void GetCounters_AfterMidnight_BeforeFirstLog_ShowsZeroToday()
+    {
+        // 模拟"进程跨 0 点存活、当日尚无查询"：内存 key 与计数停在昨日（与真实跨日后的进程状态一致）
+        var (store, logger, counter, _) = Create();
+        using (store)
+        {
+            _ = logger.GetCounters(); // 先完成初始化，避免 Load 把 key 拉回今天掩盖问题
+            string yesterday = DateTime.Today.AddDays(-1).ToString("yyyy-MM-dd");
+            for (int i = 0; i < 3; i++)
+            {
+                counter.Increment(yesterday);
+            }
+
+            AuditCounters counters = logger.GetCounters();
+
+            Assert.Equal(0, counters.TodayCounter);
+            Assert.Equal(0, counters.TodayPersisted);
+            Assert.Equal(DateTime.Today.ToString("yyyy-MM-dd"), counters.TodayDateKey);
+            Assert.Equal(3, counters.TotalCounter); // total 不受跨日影响
+        }
+    }
+
+    [Fact]
+    public void Query_AfterMidnight_BeforeFirstLog_CountersAligned()
+    {
+        // 分页接口的 counters 与顶栏同源，一并覆盖
+        var (store, logger, counter, _) = Create();
+        using (store)
+        {
+            _ = logger.Query(new AuditLogQuery());
+            string yesterday = DateTime.Today.AddDays(-1).ToString("yyyy-MM-dd");
+            counter.Increment(yesterday);
+
+            AuditLogPage page = logger.Query(new AuditLogQuery());
+
+            Assert.Equal(0, page.Counters.TodayCounter);
+            Assert.Equal(0, page.Counters.TodayPersisted);
+        }
+    }
+
+    [Fact]
     public void GetCounters_TotalDecreases_AfterCleanup_DailyUntouched()
     {
         // 清理只按删除条数扣减 total（既有语义：daily 不动）；GetCounters 反映扣减后快照。

@@ -27,6 +27,41 @@ public class AuditCounterTests : IDisposable
     private static string TodayKey() => DateTime.Today.ToString("yyyy-MM-dd");
 
     [Fact]
+    public void EnsureToday_StaleKey_SwitchesToTodayPersistedRow()
+    {
+        var (options, _) = CreateOptions();
+        using var loggerFactory = LoggerFactory.Create(_ => { });
+        var counter = new AuditCounter(options, loggerFactory.CreateLogger<AuditCounter>());
+        counter.Load();
+
+        string yesterday = DateTime.Today.AddDays(-1).ToString("yyyy-MM-dd");
+        counter.Increment(yesterday);
+        counter.Increment(yesterday);
+        Assert.Equal(2, counter.TodayCount);
+
+        counter.EnsureToday();
+
+        Assert.Equal(0, counter.TodayCount);
+        Assert.Equal(TodayKey(), counter.TodayDateKey);
+        Assert.Equal(2, counter.TotalCurrent);
+    }
+
+    [Fact]
+    public void EnsureToday_SameDay_NoOp()
+    {
+        var (options, _) = CreateOptions();
+        using var loggerFactory = LoggerFactory.Create(_ => { });
+        var counter = new AuditCounter(options, loggerFactory.CreateLogger<AuditCounter>());
+        counter.Load();
+        counter.Increment(TodayKey());
+        counter.Increment(TodayKey());
+
+        counter.EnsureToday();
+
+        Assert.Equal(2, counter.TodayCount); // 同日不重置
+    }
+
+    [Fact]
     public void Load_OnEmptyDb_ReturnsZero()
     {
         var (options, _) = CreateOptions();
