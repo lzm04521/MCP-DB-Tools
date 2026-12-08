@@ -159,7 +159,7 @@ public sealed class EnvironmentInfoService : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogSafely(LogLevel.Error, null, "取消在途环境信息采集时出现异常：异常类型={ExceptionType}", ex.GetType().Name);
+            _logger.LogError("取消在途环境信息采集时出现异常：异常类型={ExceptionType}", ex.GetType().Name);
         }
     }
 
@@ -176,7 +176,7 @@ public sealed class EnvironmentInfoService : IDisposable
 
     /// <summary>
     /// 一次采集的全过程：探测 → 异常归类 → 收尾。探测过程中的取消与异常都在这里归类成记录或丢弃，
-    /// 不会作为故障逃出返回的任务（记日志一律经 <see cref="SafeLogger"/>，日志器失效也拦不住流程走到收尾）；
+    /// 不会作为故障逃出返回的任务（文件日志器自身不抛，见 FileLogger.Log，日志写不进去也拦不住流程走到收尾）；
     /// 收尾时在途项一律摘除。
     /// </summary>
     private async Task<EnvironmentInfoView> ProbeAsync(EnvKey key, string project, ResolvedDatabase db, string fingerprint)
@@ -202,9 +202,7 @@ public sealed class EnvironmentInfoService : IDisposable
             // 只记异常类型名与堆栈：message 可能带驱动原始报错、主机名；堆栈只含方法与源码位置。
             // 不把异常对象传给 logger，避免它把 message 带出去
             string stackTrace = string.IsNullOrEmpty(ex.StackTrace) ? "" : " 堆栈=" + ex.StackTrace;
-            _logger.LogSafely(
-                LogLevel.Warning,
-                null,
+            _logger.LogWarning(
                 "环境信息采集出现未预期异常，按失败处理：{Project}/{Environment} 异常类型={ExceptionType}{StackTrace}",
                 key.Project, key.Environment, ex.GetType().Name, stackTrace);
             record = FailureRecord(key, fingerprint, EnvironmentInfoRules.CategoryFailed);
@@ -291,7 +289,7 @@ public sealed class EnvironmentInfoService : IDisposable
 
     /// <summary>
     /// 采集收尾：落库前复核 → 摘在途项并写记录（同一把锁内）→ 保存 → 记日志。
-    /// 不向外抛：记日志经 <see cref="SafeLogger"/>，保存经 <see cref="SaveRecords"/> 兜住。
+    /// 不向外抛：文件日志器自身不抛，保存经 <see cref="SaveRecords"/> 兜住。
     /// </summary>
     private EnvironmentInfoView Complete(EnvKey key, EnvironmentInfoRecord? record, string fingerprint, long elapsedMs)
     {
@@ -307,6 +305,7 @@ public sealed class EnvironmentInfoService : IDisposable
             }
             catch (Exception ex)
             {
+                // 兜底：加载校验之后 GetResolved 正常情况下不会抛；保留这段是为了万一抛出时在途项仍一定被摘除
                 configReadError = ex;
             }
         }
@@ -344,8 +343,7 @@ public sealed class EnvironmentInfoService : IDisposable
 
         if (configReadError is not null)
         {
-            _logger.LogSafely(
-                LogLevel.Error,
+            _logger.LogError(
                 configReadError,
                 "环境信息采集结束时读取当前配置失败，本次结果丢弃：{Project}/{Environment}",
                 key.Project, key.Environment);
@@ -353,18 +351,14 @@ public sealed class EnvironmentInfoService : IDisposable
 
         if (discardReason is not null)
         {
-            _logger.LogSafely(
-                LogLevel.Information,
-                null,
+            _logger.LogInformation(
                 "环境信息采集结束：{Project}/{Environment} 结果已丢弃（{Reason}） 耗时={ElapsedMs}ms",
                 key.Project, key.Environment, discardReason, elapsedMs);
             return EnvironmentInfoRules.Pending().View;
         }
 
         SaveRecords();
-        _logger.LogSafely(
-            LogLevel.Information,
-            null,
+        _logger.LogInformation(
             "环境信息采集结束：{Project}/{Environment} 状态={Status} 失败类别={Error} 未取到组={Partial} 耗时={ElapsedMs}ms",
             key.Project, key.Environment, record!.Status, record.Error ?? "-", string.Join(",", record.Partial), elapsedMs);
         // 复用新鲜度规则把记录转成视图：指纹传记录自身的，必然命中记录分支
@@ -392,7 +386,7 @@ public sealed class EnvironmentInfoService : IDisposable
             {
                 // Save 约定不抛出，这里不依赖它：万一它内部（比如它的日志器）抛了，也不能带进调用方——
                 // 内存记录已经更新，落盘只是尽力而为
-                _logger.LogSafely(LogLevel.Error, ex, "保存环境信息记录时出现异常，本次记录仅保留在内存");
+                _logger.LogError(ex, "保存环境信息记录时出现异常，本次记录仅保留在内存");
             }
         }
     }
@@ -450,7 +444,7 @@ public sealed class EnvironmentInfoService : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogSafely(LogLevel.Error, ex, "配置热重载后的环境信息刷新失败");
+            _logger.LogError(ex, "配置热重载后的环境信息刷新失败");
         }
     }
 

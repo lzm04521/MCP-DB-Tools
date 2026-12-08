@@ -3,13 +3,14 @@ using System.Text.Json;
 using McpDbTools.Server.Configuration;
 using McpDbTools.Server.Database;
 using Microsoft.Extensions.Logging;
+using McpDbTools.Server.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace McpDbTools.Tests;
 
 /// <summary>
 /// 环境实际信息采集相关测试的共享工具：配置 JSON 构造、记录文件读写、探测语句结果行、
-/// 时序等待与有界否定断言、可捕获 / 调用即抛的日志器、带计数的 provider 桩。
+/// 时序等待与有界否定断言、可捕获日志器与降级文件日志器的构造、带计数的 provider 桩。
 /// 集中一份，避免跨测试文件逐字复制（B1）。
 /// </summary>
 internal static class TestSupport
@@ -156,6 +157,21 @@ internal static class TestSupport
         await Task.Delay(ProbeQuietWindowMs);
         Assert.True(Calls() == expectedCalls, $"{what}：{ProbeQuietWindowMs}ms 后又收到调用（累计 {Calls()} 次）");
     }
+
+    // ───────── 日志器 ─────────
+
+    /// <summary>
+    /// 真实的、当前写不进去的文件日志器：用同名文件占住日志目录。
+    /// 不能靠删目录来制造——目录缺失时写入器会自己建回；占住路径则写入器也建不出来。
+    /// 文件日志器写不进去时不抛（FileLogger.Log 内兜底），用它证明流程在此情况下照常收尾。
+    /// </summary>
+    internal static ILogger<T> CreateDegradedFileLogger<T>(string logDir)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(logDir)!);
+        File.WriteAllText(logDir, "占住日志目录路径的同名文件");
+        var provider = new FileLoggerProvider(logDir, retentionDays: 1);
+        return LoggerFactory.Create(b => b.AddProvider(provider)).CreateLogger<T>();
+    }
 }
 
 /// <summary>
@@ -288,19 +304,4 @@ internal sealed class CapturingLogger<T> : ILogger<T>
             _entries.Add((logLevel, exception, formatter(state, exception)));
         }
     }
-}
-
-/// <summary>
-/// 调用即抛的日志器：模拟文件日志器写失败（日志文件被占用、磁盘满、无写权限）。
-/// <see cref="IsEnabled"/> 返回 true，贴近生产 <c>FileLogger</c>：失败发生在真正写入时，而不是开关查询时。
-/// </summary>
-internal sealed class ThrowingLogger<T> : ILogger<T>
-{
-    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => throw new IOException("日志器不可用");
-
-    public bool IsEnabled(LogLevel logLevel) => true;
-
-    public void Log<TState>(
-        LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-        => throw new IOException("日志器不可用");
 }

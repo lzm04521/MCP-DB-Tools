@@ -65,13 +65,13 @@ public sealed class EnvironmentInfoStore
         }
         catch (Exception ex)
         {
-            // 记录文件是可再生的缓存，解析失败不能阻止启动：记日志也不得抛出（日志器失效时无处可报）
-            _logger.LogSafely(LogLevel.Error, ex, "读取环境信息记录文件失败，按空记录处理：{FilePath}", _filePath);
+            // 记录文件是可再生的缓存，解析失败不能阻止启动；文件日志器自身不抛（见 FileLogger.Log），这里记日志不会把异常带出去
+            _logger.LogError(ex, "读取环境信息记录文件失败，按空记录处理：{FilePath}", _filePath);
             return new Dictionary<EnvKey, EnvironmentInfoRecord>();
         }
     }
 
-    /// <summary>整文件重写：写临时文件再替换。失败只记 Error 日志并清理临时文件，不抛出（日志器自己抛出时同样不抛出）。</summary>
+    /// <summary>整文件重写：写临时文件再替换。失败只记 Error 日志并清理临时文件，不抛出。</summary>
     public void Save(IReadOnlyCollection<EnvironmentInfoRecord> records)
     {
         // 临时文件与目标同目录，保证替换在同一卷内完成；替换前排序，使相同输入产出相同文件内容
@@ -91,10 +91,10 @@ public sealed class EnvironmentInfoStore
         }
         catch (Exception ex)
         {
-            // 先清理再记日志，且记日志不得抛出：日志器会随日志文件被占用、磁盘满、无写权限而失败，
-            // 不能让它跳过临时文件的清理，也不能让它带破 Save"不抛出"的约定
+            // 先清理再记日志：日志器会随日志文件被占用、磁盘满、无写权限而写不进去（它自身不抛，见 FileLogger.Log），
+            // 次序上不能让记日志有机会跳过临时文件的清理
             TryDeleteTemp(tempPath);
-            _logger.LogSafely(LogLevel.Error, ex, "写入环境信息记录文件失败，本次记录仅保留在内存：{FilePath}", _filePath);
+            _logger.LogError(ex, "写入环境信息记录文件失败，本次记录仅保留在内存：{FilePath}", _filePath);
         }
     }
 
@@ -110,7 +110,7 @@ public sealed class EnvironmentInfoStore
         }
         catch (Exception ex)
         {
-            _logger.LogSafely(LogLevel.Warning, ex, "清理环境信息记录临时文件失败：{TempPath}", tempPath);
+            _logger.LogWarning(ex, "清理环境信息记录临时文件失败：{TempPath}", tempPath);
         }
     }
 }

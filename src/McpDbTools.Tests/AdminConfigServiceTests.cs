@@ -980,6 +980,34 @@ public class AdminConfigServiceTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("""{"myproj":null}""", "databases →「myproj」的值不能为空（应为对象）")]
+    [InlineData("""{"myproj":{"environments":{"prod":null}}}""", "databases →「myproj」→ environments →「prod」的值不能为空（应为对象）")]
+    public void ImportPreview_NullValue_ReturnsValidationError(string imported, string expected)
+    {
+        var (store, service, _) = Create("{\"databases\":{}}");
+        using (store)
+        {
+            ImportPreviewResponse resp = service.GetImportPreview(imported);
+            Assert.Contains(resp.Errors, e => e.Contains(expected, StringComparison.Ordinal));
+            Assert.Equal(1, resp.ParsedProjectCount);
+        }
+    }
+
+    [Fact]
+    public async Task ApplyImport_NullProjectValue_RejectedWithoutWriting()
+    {
+        var (store, service, configPath) = Create("{\"databases\":{}}");
+        string before = File.ReadAllText(configPath);
+        using (store)
+        {
+            ImportApplyResult result = await service.ApplyImportAsync("""{"myproj":null}""", CancellationToken.None);
+            Assert.False(result.Success);
+            Assert.Contains(result.Errors, e => e.Contains("值不能为空", StringComparison.Ordinal));
+        }
+        Assert.Equal(before, File.ReadAllText(configPath));
+    }
+
     [Fact]
     public void ImportPreview_DoesNotMutateCurrentConfig()
     {

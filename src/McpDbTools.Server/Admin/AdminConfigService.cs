@@ -429,6 +429,14 @@ public sealed class AdminConfigService
             // System.Text.Json 反序列化 Dictionary<string,T> 用 Ordinal 比较器（PropertyNameCaseInsensitive
             // 只影响属性绑定，不影响字典 key 比较器）。不重建会导致 mixed-case key（如 current "ERP" vs
             // imported "erp"）被当成两个不同项目，imported 静默丢失。此处显式重建为 OrdinalIgnoreCase。
+            // 反序列化对 "项目名": null 不报错，只会留下值为 null 的条目；下面的重建与合并都会解引用它，
+            // 先过校验，给出带路径的错误
+            List<string> nullProblems = ConfigValidator.FindNullProblems(imported);
+            if (nullProblems.Count > 0)
+            {
+                errors.AddRange(nullProblems);
+                return (null, BuildPreview(plan, errors, imported.Count));
+            }
             imported = RebuildImportedCaseInsensitive(imported);
         }
         catch (JsonException ex)

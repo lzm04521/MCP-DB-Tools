@@ -10,8 +10,9 @@ namespace McpDbTools.Server.Configuration;
 /// <para>
 /// 设计要点：
 /// <list type="bullet">
-/// <item>启动时从磁盘读取 config.json，文件缺失时使用空配置快照，解析失败则抛异常阻止启动（错误必须暴露，见全局规则）。</item>
+/// <item>启动时从磁盘读取 config.json，文件缺失时使用空配置快照，解析失败或内容校验不通过（声明为非可空的节点写成 null）则抛异常阻止启动（错误必须暴露，见全局规则）。</item>
 /// <item>FileSystemWatcher 监听变更，去抖后重新读取并原子替换内存快照。</item>
+/// <item>重载时文件不存在（变更事件后被移走）保持当前快照，不当作配置被清空。</item>
 /// <item>正在执行的查询使用变更前的旧快照完成，互不干扰。</item>
 /// </list>
 /// </para>
@@ -36,8 +37,14 @@ public sealed class ConfigStore : IDisposable
         _logger = logger;
         _configPath = Path.GetFullPath(options.Value.ConfigPath);
 
-        // 启动时即加载——文件缺失时使用空配置；解析失败仍必须暴露，不吞错
-        _current = Load();
+        // 启动时即加载——文件缺失时使用空配置；解析失败或内容无效仍必须暴露，不吞错
+        DatabasesConfig? loaded = Load();
+        if (loaded is null)
+        {
+            _logger.LogWarning("配置文件不存在，使用空配置等待后续保存或热重载创建: {Path}", _configPath);
+            loaded = new DatabasesConfig();
+        }
+        _current = loaded;
 
         // FileSystemWatcher 监听数据目录下的 config.json
         _watcher = new FileSystemWatcher(DataDirectoryResolver.Resolve(_configPath), Path.GetFileName(_configPath))
@@ -67,19 +74,34 @@ public sealed class ConfigStore : IDisposable
     /// <summary>加载配置并合并三层阻止关键字，返回不可变快照。</summary>
     public ResolvedConfig GetResolved() => ResolvedConfigBuilder.Build(_current);
 
-    private DatabasesConfig Load()
+    private DatabasesConfig? Load()
     {
         if (!File.Exists(_configPath))
         {
-            _logger.LogWarning("配置文件不存在，使用空配置等待后续保存或热重载创建: {Path}", _configPath);
-            return new DatabasesConfig();
+            return null;
         }
 
         string json = File.ReadAllText(_configPath);
-        DatabasesConfig? config = JsonSerializer.Deserialize<DatabasesConfig>(json, JsonOptions);
+        DatabasesConfig? config;
+        try
+        {
+            config = JsonSerializer.Deserialize<DatabasesConfig>(json, JsonOptions);
+        }
+        catch (JsonException ex)
+        {
+            // 报错带上文件路径：启动失败提示与热重载日志里要能看出是哪个文件
+            throw new InvalidDataException($"配置文件解析失败（{_configPath}）：{ex.Message}", ex);
+        }
         if (config is null)
         {
             throw new InvalidDataException($"配置文件解析结果为空: {_configPath}");
+        }
+        // 声明为非可空的节点写成 null：反序列化不报错，但之后每个解引用处都会抛空引用，在这里一次列全
+        List<string> problems = ConfigValidator.FindNullProblems(config);
+        if (problems.Count > 0)
+        {
+            throw new InvalidDataException(
+                $"配置文件内容无效（{_configPath}）：{Environment.NewLine}{string.Join(Environment.NewLine, problems)}");
         }
         return config;
     }
@@ -94,7 +116,14 @@ public sealed class ConfigStore : IDisposable
     {
         try
         {
-            DatabasesConfig fresh = Load();
+            DatabasesConfig? fresh = Load();
+            if (fresh is null)
+            {
+                // 变更事件之后的去抖窗口内文件被移走，这不是配置变更：按空配置替换会让全部工具短暂看到零个项目，
+                // 还会让采集服务清空记录。保持当前快照，也不触发 Reloaded
+                _logger.LogWarning("配置文件不存在，保持当前配置继续运行: {Path}，项目数 {Count}", _configPath, _current.Projects.Count);
+                return;
+            }
             // 原子替换：赋值引用是原子的，旧查询仍持有旧引用
             _current = fresh;
             _logger.LogInformation("配置已热重载: 项目数 {Count}", fresh.Projects.Count);

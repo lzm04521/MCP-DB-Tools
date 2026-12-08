@@ -48,7 +48,7 @@ SQL 安全守卫  SqlGuard：白名单 + 三层黑名单（只读/写池按环�
 - **SQL 安全守卫**：白名单（只读语句）+ 三层黑名单双重校验，拦截多语句注入
 - **非生产环境 DB 写支持**：环境配置 `allowWrite=true` 时，允许 `INSERT` / `UPDATE` / `DELETE` / `CREATE` / `ALTER` / `DROP INDEX` / `MERGE` / `REPLACE` 等 DML/DDL，以及 `COMMENT ON`（补表/列注释）写操作，返回受影响行数；生产环境（`isProduction=true`）后端兜底强制只读，与 `allowWrite` 互斥（即便手改 `config.json` 也不生效）
 - **全局关键字分只读池/写池**：阻止关键字按环境开关分别生效；Admin UI 关键字页额外展示代码内置固定关键字（只读，无法在页面修改）
-- **配置热重载**：改 `config.json` 即时生效，无需重启（端口除外）
+- **配置热重载**：改 `config.json` 即时生效，无需重启（端口除外）；内容无效或文件被移走时保持上一次有效的配置，启动时内容无效会弹窗提示并退出
 - **并发与连接池可控**：每个 `(project, env)` 独立并发闸门，避免高并发打满连接池
 - **审计日志**：本地 SQLite 全局记录查询与阻止，支持自动/手动清理；可选记录查询结果（弹窗懒加载查看）
 - **AI 友好返回**：四工具缺省返回 text 纯文本；`db_query` 可传 `format="tsv"/"json"`、`db_list` 可传 `format="json"` 回退结构化 JSON
@@ -422,7 +422,7 @@ ConfigStore__ConfigPath=D:/GitHub/MCP-DB-Tools/src/McpDbTools.Server/config.json
   dotnet run --project src/McpDbTools.Server
 ```
 
-> 开发时 `dotnet run` 走控制台 + ASP.NET Core logging 管道；托盘应用（WinExe）无控制台，日志走文件（数据目录 `logs/app-yyyyMMdd.txt`）。
+> 开发时 `dotnet run` 走控制台 + ASP.NET Core logging 管道；托盘应用（WinExe）无控制台，日志走文件（数据目录 `logs/app-yyyyMMdd.txt`）。日志文件写不进去（被占用、磁盘满、无权限）时服务照常运行：托盘会提示，恢复后自动续写并在文件里留一行缺口说明。
 
 ### 项目结构
 
@@ -430,11 +430,11 @@ ConfigStore__ConfigPath=D:/GitHub/MCP-DB-Tools/src/McpDbTools.Server/config.json
 src/McpDbTools.Server/
 ├── Admin/             # Admin API、配置读写、测试连接、备份管理、全局设置
 ├── Audit/             # 审计日志（SQLite + Channel 异步串行写入）
-├── Configuration/     # 配置模型、热重载、三层关键字合并、连接串拼接、DataDirectoryResolver 数据目录解析
+├── Configuration/     # 配置模型、加载校验、热重载、三层关键字合并、连接串拼接、DataDirectoryResolver 数据目录解析
 ├── Database/          # 四种数据库 provider + 工厂 + 每环境并发限流器 + 环境实际信息后台采集（env-info.json）
 ├── Maintenance/       # 运维清理后台服务（审计日志/备份自动清理）
-├── Hosting/           # TrayHost 托盘宿主、RunningState、RestartHelper（改端口延迟重启）
-├── Logging/           # FileLoggerProvider（托盘无控制台时文件日志）
+├── Hosting/           # TrayHost 托盘宿主、WebHostRunner（后台运行 Web 宿主）、RunningState、RestartHelper（改端口延迟重启）、StartupError（启动失败提示）
+├── Logging/           # FileLoggerProvider（托盘无控制台时文件日志；写失败不抛、目录被删自动重建，托盘提示）
 ├── Security/          # SqlGuard SQL 安全守卫
 ├── Tools/             # db_list / db_query / db_schema / db_explain 四个 MCP 工具
 ├── wwwroot/admin/     # 静态 Admin UI（无 npm 构建链 SPA）

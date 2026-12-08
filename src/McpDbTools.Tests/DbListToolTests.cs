@@ -449,14 +449,56 @@ public class DbListToolTests : IDisposable
         Assert.False(doc.RootElement.TryGetProperty("errorCode", out _));
         JsonElement env = Assert.Single(
             doc.RootElement.GetProperty("projects")[0].GetProperty("environments").EnumerateArray());
-        // 现状：单环境分支按调用方传入的大小写渲染环境名；落盘用配置里的规范键（下方断言）
-        Assert.Equal("PROD", env.GetProperty("name").GetString());
+        // 输出用配置里的写法（不是调用方传入的大小写）；落盘也用配置里的规范键（下方断言）
+        Assert.Equal("Prod", env.GetProperty("name").GetString());
 
         // 请求触发的后台采集落盘时用配置里的规范键（而不是调用方的大小写）
         await UntilAsync(() => LoadRecords().Count == 1, "环境信息记录写入");
         EnvironmentInfoRecord record = Assert.Single(LoadRecords().Values);
         Assert.Equal("p", record.Project);
         Assert.Equal("Prod", record.Environment);
+    }
+
+    [Fact]
+    public async Task EnvironmentNameDifferentCase_TextOutputContainsEnvironmentLine()
+    {
+        // 配置里的环境键是 "Prod"，调用时传 "prod"：查找忽略大小写，输出必须是配置里的写法
+        var tool = CreateTool("""{"p":{"defaultEnvironment":"Prod","environments":{"Prod":{"type":"sqlserver","connectionString":"cs"}}}}""");
+
+        string text = await tool.ListProjects(project: "p", environment: "prod");
+
+        // 默认探测桩阻塞，视图恒为"采集中"
+        Assert.Equal(
+            "p (default Prod)\n" +
+            "Prod\tsqlserver\t\\N\tprod=n\twrite=n\tmaxRows=1000\n" +
+            "  info\t采集中",
+            text);
+    }
+
+    [Fact]
+    public async Task ProjectNameDifferentCase_OutputUsesConfiguredName()
+    {
+        // 配置里的项目键是 "MyProj"，调用时传 "myproj"：text 的头行与环境行、json 的 name 都用配置里的写法
+        var tool = CreateTool("""{"MyProj":{"defaultEnvironment":"Prod","environments":{"Prod":{"type":"sqlserver","connectionString":"cs"}}}}""");
+        _probeHandler = (_, _) => Task.FromResult(SqlServerCore());
+
+        string text = await tool.ListProjects(project: "myproj", environment: "PROD");
+        string json = await tool.ListProjects(project: "myproj", environment: "PROD", format: "json");
+
+        Assert.StartsWith("MyProj (default Prod)\nProd\t", text);
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal("MyProj", doc.RootElement.GetProperty("projects")[0].GetProperty("name").GetString());
+    }
+
+    [Fact]
+    public async Task ProjectNameDifferentCase_EnvironmentNotFound_EchoesCallerSpelling()
+    {
+        // 报错文案仍回显调用方的写法，方便对照自己传了什么
+        var tool = CreateTool("""{"MyProj":{"defaultEnvironment":"Prod","environments":{"Prod":{"type":"sqlserver","connectionString":"cs"}}}}""");
+
+        string text = await tool.ListProjects(project: "myproj", environment: "nosuch");
+
+        Assert.Equal("FAIL ENVIRONMENT_NOT_FOUND: 环境不存在: nosuch。项目 myproj 可用环境: Prod", text);
     }
 
     [Fact]

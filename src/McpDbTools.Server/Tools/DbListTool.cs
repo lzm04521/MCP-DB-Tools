@@ -77,8 +77,9 @@ public sealed class DbListTool
                 : ProjectListBuilder.SerializeFailText("PROJECT_NOT_FOUND", error));
         }
 
-        // project 存在：找到对应 KeyValuePair 供详情构造使用
-        var projPair = new KeyValuePair<string, ResolvedProject>(project!, proj);
+        // project 存在：找到对应 KeyValuePair 供详情构造使用。键用配置里的写法——查找忽略大小写，
+        // 但输出要给 agent 正确的项目名，而不是回显调用方传入的大小写
+        var projPair = new KeyValuePair<string, ResolvedProject>(proj.ProjectName, proj);
 
         // 行为 2/3：不传 environment → 该项目全环境详情
         if (!hasEnvironment)
@@ -102,11 +103,12 @@ public sealed class DbListTool
                 : ProjectListBuilder.SerializeFailText("ENVIRONMENT_NOT_FOUND", error));
         }
 
-        // 行为 3：project + environment 均存在 → 单环境详情
+        // 行为 3：project + environment 均存在 → 单环境详情。环境键同样用配置里的写法（db.Environment）：
+        // 传调用方的写法会让 text 档的过滤做区分大小写的比较，环境行被跳过、只剩项目头行
         Dictionary<string, EnvironmentInfoView> singleInfos = GetInfos(proj, new[] { db });
         return Task.FromResult(asJson
-            ? ProjectListBuilder.SerializeSuccess(new List<object> { ProjectListBuilder.BuildSingleEnvironment(projPair, environment!, singleInfos) })
-            : ProjectListBuilder.BuildProjectEnvironmentsText(projPair, singleInfos, environment!));
+            ? ProjectListBuilder.SerializeSuccess(new List<object> { ProjectListBuilder.BuildSingleEnvironment(projPair, db.Environment, singleInfos) })
+            : ProjectListBuilder.BuildProjectEnvironmentsText(projPair, singleInfos, db.Environment));
     }
 
     /// <summary>

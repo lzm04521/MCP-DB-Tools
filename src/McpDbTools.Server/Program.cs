@@ -22,8 +22,17 @@ using ModelContextProtocol.AspNetCore;
 using Velopack;
 
 VelopackApp.Build().Run();
-int adminPort = AdminStartupOptions.ParsePort(args);
-await RunAsync(args, adminPort);
+try
+{
+    int adminPort = AdminStartupOptions.ParsePort(args);
+    await RunAsync(args, adminPort);
+}
+catch (Exception ex)
+{
+    // 启动阶段的异常走到这里：无控制台的 WinExe 不能只是静默退出。顶层没有日志器可用，只能写 stderr
+    Console.Error.WriteLine(ex);
+    StartupError.Report(ex.Message);
+}
 
 static async Task RunAsync(string[] args, int adminPort)
 {
@@ -33,7 +42,7 @@ static async Task RunAsync(string[] args, int adminPort)
         Args = args,
         WebRootPath = webRoot
     });
-    ConfigureLogging(builder.Logging);
+    FileLoggerProvider fileLogger = ConfigureLogging(builder.Logging);
     ConfigureBusinessServices(builder.Services, builder.Configuration);
     builder.Services.AddSingleton<AdminConfigService>();
     builder.Services.AddSingleton<ConnectionStringFormService>();
@@ -66,6 +75,18 @@ static async Task RunAsync(string[] args, int adminPort)
         .WithToolsFromAssembly();
 
     var app = builder.Build();
+
+// 配置在启动时即校验。ConfigStore 要到后台任务启动宿主时才构造，失败只会让托盘静默消失；
+// 这里在主线程先解析一次，内容无效时异常同步抛到顶层，由 StartupError 提示
+try
+{
+    _ = app.Services.GetRequiredService<ConfigStore>();
+}
+catch (Exception ex)
+{
+    app.Logger.LogError(ex, "启动失败");
+    throw;
+}
 
     // /mcp 非 2xx 响应体日志（doc/20260901 P6）：JsonRpcError 的 code/message 只在响应体内，
     // 框架 Information 日志不记 body，握手/重连类 400 无法诊断。仅 /mcp 路径做响应体缓冲，
@@ -409,25 +430,18 @@ static async Task RunAsync(string[] args, int adminPort)
     app.Logger.LogInformation("Admin UI: http://127.0.0.1:{Port}/admin", adminPort);
     app.Logger.LogInformation("MCP HTTP: http://127.0.0.1:{Port}/mcp", adminPort);
 
-    // 托盘模式：Web 宿主在后台 Task 运行（不阻塞），主线程跑 WinForms 消息循环。
-    // Web 宿主异常退出时触发 StopApplication，让 TrayHost 的 ApplicationStopped 回调退出消息循环。
     var lifetime = app.Services.GetRequiredService<IHostApplicationLifetime>();
-    _ = Task.Run(async () =>
-    {
-        try
-        {
-            await app.RunAsync();
-        }
-        catch (Exception ex)
-        {
-            app.Logger.LogError(ex, "Web 宿主异常退出");
-            lifetime.StopApplication();
-        }
-    });
 
     // 主线程消息循环；TrayHost 退出（Web 宿主已优雅停止）后返回，随后 DisposeAsync 释放资源
-    using var tray = new TrayHost(lifetime, adminPort);
+    using var tray = new TrayHost(lifetime, adminPort, fileLogger);
+
+    // 托盘模式：Web 宿主在后台 Task 运行（不阻塞），主线程跑 WinForms 消息循环。
+    // 启动失败（如端口被占用）：托盘把提示排到 UI 线程弹窗，弹窗关闭后再停宿主（见 TrayHost.PostStartupFailure）；
+    // 启动还没完成用户就要求退出或重启：按正常退出收尾，不弹窗（见 TrayHost.PostStartupAborted）。
+    Task hostTask = Task.Run(() => WebHostRunner.RunAsync(app, adminPort, tray.PostStartupFailure, tray.PostStartupAborted));
     tray.Run();
+    // 消息循环退出后等后台任务结束再退，最后释放宿主
+    await hostTask;
     await app.DisposeAsync();
 }
 
@@ -460,14 +474,17 @@ static void ConfigureBusinessServices(IServiceCollection services, IConfiguratio
     services.AddSingleton<DbExplainTool>();
 }
 
-static void ConfigureLogging(ILoggingBuilder logging)
+/// <summary>
+/// 控制台与文件两个日志出口。返回文件日志 provider，供托盘读取写入状态（写不进去时提示）。
+/// </summary>
+static FileLoggerProvider ConfigureLogging(ILoggingBuilder logging)
 {
     // console → stderr：服务/计划任务承载下不可见，交互式启动时仍有用，保留。
     logging.AddConsole(o => o.LogToStandardErrorThreshold = LogLevel.Trace);
     // 文件日志：托盘模式无控制台窗口，文件是唯一可见的诊断通道。
     // 写入数据目录 logs/app-yyyyMMdd.txt，UTF-8、按日滚动、启动清理 30 天前旧文件。
     string logDir = Path.Combine(DataDirectoryResolver.EnsureExists(), "logs");
-    logging.AddDailyFile(logDir);
+    return logging.AddDailyFile(logDir);
 }
 
 /// <summary>

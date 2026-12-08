@@ -72,12 +72,9 @@ public class ConfigStoreReloadedEventTests : IDisposable
 
             File.WriteAllText(configPath, OneProjectJson);
 
-            // 订阅方异常若未捕获会让定时器线程崩溃；轮询等待快照替换，避免依赖回调时序
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < 10000 && store.Current.Projects.Count == 0)
-            {
-                await Task.Delay(50);
-            }
+            // 订阅方异常若未捕获会让定时器线程崩溃。生产顺序是先替换快照、再触发事件、最后记 Error：
+            // 等到那条 Error 日志出现再断言，避免抢在日志前执行
+            await TestSupport.UntilAsync(() => _logger.Count("配置重载事件处理异常") == 1, "订阅方异常已上报");
 
             Assert.True(subscriberRan, "订阅方没有被调用");
             Assert.Single(store.Current.Projects);

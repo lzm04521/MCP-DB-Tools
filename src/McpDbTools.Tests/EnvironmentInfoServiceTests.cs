@@ -537,7 +537,7 @@ public class EnvironmentInfoServiceTests
     }
 
     [Fact]
-    public async Task RefreshAsync_WhenCurrentConfigCannotBeResolved_DiscardsResultAndEnvCanRefreshAgain()
+    public async Task RefreshAsync_WhileConfigFileBecomesInvalid_ResultIsKeptAndEnvCanRefreshAgain()
     {
         TaskCompletionSource gate = NewGate();
         var stub = new ProbeStub(DatabaseType.SqlServer)
@@ -546,35 +546,29 @@ public class EnvironmentInfoServiceTests
         };
         using Fixture f = new(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
         f.CreateService(stub);
-        TaskCompletionSource reloaded = NewGate();
-        f.Store.Reloaded += () => reloaded.TrySetResult();
+        int reloaded = 0;
+        f.Store.Reloaded += () => reloaded++;
         ResolvedDatabase db = f.Resolve("p", "e");
 
         Task<EnvironmentInfoView> refresh = f.Service.RefreshAsync("p", "e", db);
         await UntilAsync(() => stub.InFlight == 1, "探测进入挂起点");
 
-        // 采集挂起期间配置被改坏到无法解析（项目节点为 null）：热重载处理不抛出，收尾时读不出当前配置。
-        // 注：ConfigStore 是具体类、没有可注入的替身（控制器的裁定：不抽接口），只能用畸形配置触发"读不出当前配置"。
+        // 采集挂起期间配置被改坏（项目节点为 null）：加载校验拒绝这次重载，旧配置继续生效，Reloaded 不触发
         f.WriteConfig("""{"databases":{"p":null}}""");
-        await reloaded.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await UntilAsync(() => f.StoreLogger.Count("配置热重载失败") == 1, "热重载被拒绝");
 
-        // 放行：只断言可观察契约——不抛出、等待方拿到 Pending、无法复核的结果不落库、失败已上报
+        // 放行：配置没变，复核通过，结果照常落库
         gate.SetResult();
-        Exception? waitError = await Record.ExceptionAsync(() => refresh.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.Null(waitError);
-        EnvironmentInfoView view = await refresh;
-        Assert.Equal(EnvironmentInfoStatus.Pending, view.Status);
+        EnvironmentInfoView view = await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(EnvironmentInfoStatus.Ok, view.Status);
+        Assert.Equal(0, reloaded);
         await WaitForProbesAsync(f.ServiceLogger);
-        Assert.False(File.Exists(f.RecordsPath));
-        Assert.Contains(f.ServiceLogger.Entries, e =>
-            e.Level == LogLevel.Error && e.Message.Contains("读取当前配置失败", StringComparison.Ordinal));
+        Assert.Equal("ok", Assert.Single(f.LoadRecords()).Value.Status);
 
-        // 配置修好后热重载会再触发一次采集：没有留下摘不掉的在途项
-        f.WriteConfig(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
-        await UntilAsync(() => f.Store.Current.Projects["p"] is not null, "配置恢复");
-        await WaitForProbesAsync(f.ServiceLogger, 2);
+        // 环境仍可再次采集：没有留下摘不掉的在途项
+        EnvironmentInfoView again = await f.Service.RefreshAsync("p", "e", db).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(EnvironmentInfoStatus.Ok, again.Status);
         Assert.Equal(2, stub.Calls);
-        Assert.Equal(EnvironmentInfoStatus.Ok, f.Service.Get("p", "e", f.Resolve("p", "e")).Status);
     }
 
     [Fact]
@@ -646,6 +640,28 @@ public class EnvironmentInfoServiceTests
         Assert.Equal(EnvironmentInfoStatus.Pending, view.Status);
         Assert.Equal(EnvironmentInfoStatus.Pending, refreshed.Status);
         await AssertNoProbeAsync(stub, 0, "释放后不再探测");
+    }
+
+    [Fact]
+    public async Task OnConfigReloaded_WhileConfigFileGone_KeepsRecords()
+    {
+        var stub = new ProbeStub(DatabaseType.SqlServer) { Handler = (_, _) => Task.FromResult(SqlServerCore()) };
+        using Fixture f = new(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
+        f.CreateService(stub);
+        ResolvedDatabase db = f.Resolve("p", "e");
+        EnvironmentInfoView ok = await f.Service.RefreshAsync("p", "e", db).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(EnvironmentInfoStatus.Ok, ok.Status);
+        int reloaded = 0;
+        f.Store.Reloaded += () => reloaded++;
+
+        // 变更事件之后的去抖窗口内文件被移走：重载保持旧快照、不触发 Reloaded，记录不会被当成已删除的环境清掉
+        f.WriteConfig(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
+        File.Delete(f.ConfigPath);
+        await UntilAsync(() => f.StoreLogger.Count("保持当前配置继续运行") == 1, "重载看到文件不在");
+
+        Assert.Equal(0, reloaded);
+        Assert.Equal("ok", Assert.Single(f.LoadRecords()).Value.Status);
+        Assert.Equal(EnvironmentInfoStatus.Ok, f.Service.Get("p", "e", db).Status);
     }
 
     [Fact]
@@ -783,12 +799,12 @@ public class EnvironmentInfoServiceTests
         });
     }
 
-    // ───────── 日志器失效 ─────────
-    // 文件日志器直接写日志文件，日志文件被占用、磁盘满、无写权限时都会抛。
-    // 以下用例注入"调用即抛"的日志器：后台采集任务不得以故障结束、在途项必须摘除、临时文件必须清理。
+    // ───────── 日志写不进去 ─────────
+    // 文件日志器直接写日志文件，日志文件被占用、磁盘满、无写权限时都写不进去；它自身不抛（FileLogger.Log 内兜底）。
+    // 以下用例注入真实的、写不进去的文件日志器：后台采集任务不得以故障结束、在途项必须摘除、临时文件必须清理。
 
     [Fact]
-    public async Task RefreshAsync_WhenLoggerThrows_UnexpectedExceptionReturnsFailedAndInFlightEntryIsReleased()
+    public async Task RefreshAsync_WhenLogUnwritable_UnexpectedExceptionReturnsFailedAndInFlightEntryIsReleased()
     {
         TaskCompletionSource gate = NewGate();
         var stub = new ProbeStub(DatabaseType.SqlServer)
@@ -800,7 +816,7 @@ public class EnvironmentInfoServiceTests
             }
         };
         using Fixture f = new(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
-        f.LoggerOverride = new ThrowingLogger<EnvironmentInfoService>();
+        f.LoggerOverride = TestSupport.CreateDegradedFileLogger<EnvironmentInfoService>(Path.Combine(f.TempDir, "logs"));
         f.CreateService(stub);
         ResolvedDatabase db = f.Resolve("p", "e");
 
@@ -812,7 +828,7 @@ public class EnvironmentInfoServiceTests
         await UntilAsync(() => stub.InFlight == 1, "探测进入挂起点");
         Assert.Equal(1, stub.Calls);
 
-        // 放行：探测抛出意外异常、每条日志都抛出 → 后台任务仍正常结束，等待方拿到失败视图而不是异常
+        // 放行：探测抛出意外异常、日志写不进去 → 后台任务仍正常结束，等待方拿到失败视图而不是异常
         gate.SetResult();
         EnvironmentInfoView failed = await refresh.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(EnvironmentInfoStatus.Failed, failed.Status);
@@ -827,11 +843,11 @@ public class EnvironmentInfoServiceTests
     }
 
     [Fact]
-    public async Task RefreshAsync_WhenSaveFailsAndLoggerThrows_RetainsRecordInMemoryAndCleansTempFile()
+    public async Task RefreshAsync_WhenSaveFailsAndLogUnwritable_RetainsRecordInMemoryAndCleansTempFile()
     {
         var stub = new ProbeStub(DatabaseType.SqlServer) { Handler = (_, _) => Task.FromResult(SqlServerCore()) };
         using Fixture f = new(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
-        f.LoggerOverride = new ThrowingLogger<EnvironmentInfoService>();
+        f.LoggerOverride = TestSupport.CreateDegradedFileLogger<EnvironmentInfoService>(Path.Combine(f.TempDir, "logs"));
         f.CreateService(stub);
         ResolvedDatabase db = f.Resolve("p", "e");
         File.WriteAllText(f.RecordsPath, "{}");
@@ -855,7 +871,7 @@ public class EnvironmentInfoServiceTests
     }
 
     [Fact]
-    public async Task Dispose_DuringInFlightProbe_WhenLoggerThrows_ReturnsPendingWithoutThrowing()
+    public async Task Dispose_DuringInFlightProbe_WhenLogUnwritable_ReturnsPendingWithoutThrowing()
     {
         TaskCompletionSource gate = NewGate();
         var stub = new ProbeStub(DatabaseType.SqlServer)
@@ -863,13 +879,13 @@ public class EnvironmentInfoServiceTests
             Handler = async (_, ct) => { await gate.Task.WaitAsync(ct); return SqlServerCore(); }
         };
         using Fixture f = new(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
-        f.LoggerOverride = new ThrowingLogger<EnvironmentInfoService>();
+        f.LoggerOverride = TestSupport.CreateDegradedFileLogger<EnvironmentInfoService>(Path.Combine(f.TempDir, "logs"));
         f.CreateService(stub);
         ResolvedDatabase db = f.Resolve("p", "e");
         Task<EnvironmentInfoView> refresh = f.Service.RefreshAsync("p", "e", db);
         await UntilAsync(() => stub.InFlight == 1, "探测进入挂起点");
 
-        // 关停取消走的是"丢弃 + 记一条 Information"：日志抛出也不能让等待方吃到异常
+        // 关停取消走的是"丢弃 + 记一条 Information"：日志写不进去也不能让等待方吃到异常
         f.Service.Dispose();
         EnvironmentInfoView view = await refresh.WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -879,14 +895,14 @@ public class EnvironmentInfoServiceTests
     }
 
     [Fact]
-    public async Task CreateService_WhenRecordFileCorruptedAndLoggerThrows_StartsAndProbesNormally()
+    public async Task CreateService_WhenRecordFileCorruptedAndLogUnwritable_StartsAndProbesNormally()
     {
         var stub = new ProbeStub(DatabaseType.SqlServer) { Handler = (_, _) => Task.FromResult(SqlServerCore()) };
         using Fixture f = new(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
         ResolvedDatabase db = f.Resolve("p", "e");
         // 记录文件损坏、失败又报不出去：记录文件是可再生的缓存，解析失败按空记录处理，不能阻止服务启动
         File.WriteAllText(f.RecordsPath, "{ not json");
-        f.LoggerOverride = new ThrowingLogger<EnvironmentInfoService>();
+        f.LoggerOverride = TestSupport.CreateDegradedFileLogger<EnvironmentInfoService>(Path.Combine(f.TempDir, "logs"));
 
         f.CreateService(stub);
 
@@ -908,7 +924,10 @@ public class EnvironmentInfoServiceTests
         public string RecordsPath => Path.Combine(TempDir, "env-info.json");
         public CapturingLogger<EnvironmentInfoService> ServiceLogger { get; } = new();
 
-        /// <summary>覆盖服务使用的日志器（默认用 <see cref="ServiceLogger"/>），用于注入"调用即抛"的日志器。</summary>
+        /// <summary>ConfigStore 的日志器：用例靠它等待「热重载被拒绝」「重载时文件不在」这类结果。</summary>
+        public CapturingLogger<ConfigStore> StoreLogger { get; } = new();
+
+        /// <summary>覆盖服务使用的日志器（默认用 <see cref="ServiceLogger"/>），用于注入写不进去的真实文件日志器。</summary>
         public ILogger<EnvironmentInfoService>? LoggerOverride { get; set; }
         public ConfigStore Store { get; }
         public EnvironmentInfoService Service { get; private set; } = null!;
@@ -917,10 +936,7 @@ public class EnvironmentInfoServiceTests
         {
             Directory.CreateDirectory(TempDir);
             WriteConfig(databasesJson);
-            using var loggerFactory = LoggerFactory.Create(_ => { });
-            Store = new ConfigStore(
-                loggerFactory.CreateLogger<ConfigStore>(),
-                Options.Create(new ConfigStoreOptions { ConfigPath = ConfigPath }));
+            Store = new ConfigStore(StoreLogger, Options.Create(new ConfigStoreOptions { ConfigPath = ConfigPath }));
         }
 
         public void WriteConfig(string databasesJson) => File.WriteAllText(ConfigPath, databasesJson);

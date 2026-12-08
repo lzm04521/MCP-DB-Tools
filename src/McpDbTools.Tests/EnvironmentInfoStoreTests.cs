@@ -89,10 +89,10 @@ public class EnvironmentInfoStoreTests : IDisposable
     }
 
     [Fact]
-    public void Load_CorruptedFileAndLoggerThrows_ReturnsEmptyAndDoesNotThrow()
+    public void Load_CorruptedFileAndLogUnwritable_ReturnsEmptyAndDoesNotThrow()
     {
-        // 日志器调用即抛：模拟文件日志器写失败（日志文件被占用、磁盘满、无写权限）
-        var store = new EnvironmentInfoStore(FilePath, new ThrowingLogger<EnvironmentInfoStore>());
+        // 日志写不进去：用真实的、日志目录已被删掉的文件日志器
+        var store = new EnvironmentInfoStore(FilePath, TestSupport.CreateDegradedFileLogger<EnvironmentInfoStore>(Path.Combine(_tempDir, "logs")));
         File.WriteAllText(FilePath, "{ not json");
 
         // Load 的约定是不抛出：记录文件是可再生的缓存，解析失败又报不出去时也要按空记录返回，不能阻止启动
@@ -223,14 +223,14 @@ public class EnvironmentInfoStoreTests : IDisposable
     }
 
     [Fact]
-    public void Save_TargetLockedAndLoggerThrows_CleansTempAndDoesNotThrow()
+    public void Save_TargetLockedAndLogUnwritable_CleansTempAndDoesNotThrow()
     {
-        // 日志器调用即抛：模拟文件日志器写失败（日志文件被占用、磁盘满、无写权限）
-        var store = new EnvironmentInfoStore(FilePath, new ThrowingLogger<EnvironmentInfoStore>());
+        // 日志写不进去：用真实的、日志目录已被删掉的文件日志器
+        var store = new EnvironmentInfoStore(FilePath, TestSupport.CreateDegradedFileLogger<EnvironmentInfoStore>(Path.Combine(_tempDir, "logs")));
         File.WriteAllText(FilePath, "{}");
         using (new FileStream(FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
-            // Save 的约定是不抛出：连日志器自己抛出也不能带出去
+            // Save 的约定是不抛出：日志写不进去也不能带出去
             Exception? exception = Record.Exception(() => store.Save(new[] { MakeRecord() }));
             Assert.Null(exception);
         }
