@@ -369,6 +369,10 @@ catch (Exception ex)
     api.MapPost("/test-connection", async (TestConnectionRequest request, AdminConfigService service, CancellationToken cancellationToken) =>
         Results.Ok(await service.TestConnectionAsync(request, cancellationToken)));
 
+    // 环境实际信息：只读快照，供「项目管理」页展示；页面不是采集触发点，这里不发起采集
+    api.MapGet("/environment-info", (EnvironmentInfoService service) =>
+        Results.Ok(AdminEnvironmentInfoBuilder.Build(service.Snapshot())));
+
     // 连接字符串表单弹窗：按类型把串拆成字段 / 把字段拼回串，只做转换、不落盘。
     // 拆开失败用 200 + parseError 表达；拼回时被驱动拒绝（关键字不支持、值非法）转 400 + 驱动原始消息。
     api.MapPost("/connection-string/parse", (ConnectionFormParseRequest request, ConnectionStringFormService service) =>

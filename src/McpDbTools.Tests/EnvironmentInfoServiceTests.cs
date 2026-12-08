@@ -911,6 +911,121 @@ public class EnvironmentInfoServiceTests
         Assert.Equal("ok", Assert.Single(f.LoadRecords()).Value.Status);
     }
 
+    // ───────── 只读快照：不触发采集（Admin 页面展示用） ─────────
+
+    [Fact]
+    public async Task Snapshot_NoRecord_IsPendingNotInFlight_AndDoesNotProbe()
+    {
+        var stub = new ProbeStub(DatabaseType.SqlServer) { Handler = (_, _) => Task.FromResult(SqlServerCore()) };
+        using Fixture f = new(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
+        f.CreateService(stub);
+
+        var snapshot = f.Service.Snapshot();
+
+        KeyValuePair<EnvKey, (DatabaseType Type, EnvironmentInfoView View, bool InFlight)> entry = Assert.Single(snapshot);
+        Assert.Equal(new EnvKey("p", "e"), entry.Key);
+        Assert.Equal(DatabaseType.SqlServer, entry.Value.Type);
+        Assert.Equal(EnvironmentInfoStatus.Pending, entry.Value.View.Status);
+        Assert.Empty(entry.Value.View.Facts);
+        Assert.Null(entry.Value.View.CollectedAt);
+        Assert.False(entry.Value.InFlight);
+        await AssertNoProbeAsync(stub, 0, "只读快照不触发采集");
+        Assert.False(File.Exists(f.RecordsPath));
+    }
+
+    [Fact]
+    public async Task Snapshot_OkRecordToday_ReturnsRecordWithoutProbing()
+    {
+        var stub = new ProbeStub(DatabaseType.SqlServer) { Handler = (_, _) => Task.FromResult(SqlServerCore()) };
+        using Fixture f = new(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
+        f.SeedRecords(SeedRecord(f.Resolve("p", "e"), DateTimeOffset.Now, "ok", null,
+            ("ver", "13.0.1601.5"), ("iso", "READ_COMMITTED")));
+        f.CreateService(stub);
+
+        (DatabaseType Type, EnvironmentInfoView View, bool InFlight) entry = f.Service.Snapshot()[new EnvKey("p", "e")];
+
+        Assert.Equal(EnvironmentInfoStatus.Ok, entry.View.Status);
+        Assert.Equal("13.0.1601.5", entry.View.Facts["ver"]);
+        Assert.Equal("READ_COMMITTED", entry.View.Facts["iso"]);
+        Assert.False(entry.InFlight);
+        await AssertNoProbeAsync(stub, 0, "当天已采集的环境不重采");
+    }
+
+    [Fact]
+    public async Task Snapshot_FingerprintMismatch_PendingWithoutOldFacts_AndDoesNotProbe()
+    {
+        var stub = new ProbeStub(DatabaseType.SqlServer) { Handler = (_, _) => Task.FromResult(SqlServerCore()) };
+        using Fixture f = new(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
+        // 记录的指纹与环境当前配置对不上 = 连接串改过之后还没重采
+        f.SeedRecords(new EnvironmentInfoRecord
+        {
+            Project = "p",
+            Environment = "e",
+            Fingerprint = "0123456789abcdef",
+            CollectedAt = DateTimeOffset.Now,
+            Status = "ok",
+            Facts = new Dictionary<string, string>(StringComparer.Ordinal) { ["ver"] = "13.0.1601.5" }
+        });
+        f.CreateService(stub);
+
+        (DatabaseType Type, EnvironmentInfoView View, bool InFlight) entry = f.Service.Snapshot()[new EnvKey("p", "e")];
+
+        Assert.Equal(EnvironmentInfoStatus.Pending, entry.View.Status);
+        Assert.Empty(entry.View.Facts);
+        Assert.Null(entry.View.CollectedAt);
+        Assert.False(entry.InFlight);
+        // 新鲜度判定在这里会要求重采，快照也不得发起
+        await AssertNoProbeAsync(stub, 0, "指纹不同时快照也不触发采集");
+    }
+
+    [Fact]
+    public async Task Snapshot_WhileProbeInFlight_ReportsInFlight_ThenUpdatesWhenDone()
+    {
+        TaskCompletionSource gate = NewGate();
+        var stub = new ProbeStub(DatabaseType.SqlServer)
+        {
+            Handler = async (_, ct) => { await gate.Task.WaitAsync(ct); return SqlServerCore(); }
+        };
+        using Fixture f = new(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
+        f.CreateService(stub);
+        ResolvedDatabase db = f.Resolve("p", "e");
+        EnvKey key = new("p", "e");
+
+        Assert.False(f.Service.Snapshot()[key].InFlight);
+        _ = f.Service.Get("p", "e", db); // 模拟别的触发点（agent 取用 / 配置变更）发起采集
+        await UntilAsync(() => stub.InFlight == 1, "探测进入挂起点");
+        (DatabaseType Type, EnvironmentInfoView View, bool InFlight) during = f.Service.Snapshot()[key];
+        Assert.True(during.InFlight);
+        Assert.Equal(EnvironmentInfoStatus.Pending, during.View.Status);
+
+        gate.SetResult();
+        await WaitForProbesAsync(f.ServiceLogger);
+
+        (DatabaseType Type, EnvironmentInfoView View, bool InFlight) after = f.Service.Snapshot()[key];
+        Assert.False(after.InFlight);
+        Assert.Equal(EnvironmentInfoStatus.Ok, after.View.Status);
+        Assert.Equal("13.0.1601.5", after.View.Facts["ver"]);
+    }
+
+    [Fact]
+    public void Snapshot_IgnoresRecordsOfEnvironmentsNotInConfig()
+    {
+        using Fixture f = new(Databases(("p", Envs(("e", Env(DatabaseType.SqlServer))))));
+        f.SeedRecords(new EnvironmentInfoRecord
+        {
+            Project = "p",
+            Environment = "removed",
+            Fingerprint = "0123456789abcdef",
+            CollectedAt = DateTimeOffset.Now,
+            Status = "ok"
+        });
+        f.CreateService();
+
+        var snapshot = f.Service.Snapshot();
+
+        Assert.Equal(new EnvKey("p", "e"), Assert.Single(snapshot).Key);
+    }
+
     // ───────── 测试环境 ─────────
 
     /// <summary>

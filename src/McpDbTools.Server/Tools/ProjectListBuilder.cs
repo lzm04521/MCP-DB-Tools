@@ -130,9 +130,9 @@ public static class ProjectListBuilder
     };
 
     /// <summary>
-    /// 按固定顺序输出实际存在的字段；顺序表之外的字段按采集顺序追加，避免新字段被静默丢弃。
+    /// 按固定顺序输出实际存在的字段；顺序表之外的字段按采集顺序追加，避免新字段被静默丢弃。Admin 页面的环境实际信息构造器也用它，故为 internal。
     /// </summary>
-    private static IEnumerable<KeyValuePair<string, string>> OrderedFacts(
+    internal static IEnumerable<KeyValuePair<string, string>> OrderedFacts(
         EnvironmentInfoView info, DatabaseType type)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -153,8 +153,8 @@ public static class ProjectListBuilder
         }
     }
 
-    /// <summary>状态文本：json 档的 status 取值（ok / partial / failed / pending）。</summary>
-    private static string StatusText(EnvironmentInfoStatus status) => status switch
+    /// <summary>状态文本：json 档的 status 取值（ok / partial / failed / pending）。Admin 页面的环境实际信息构造器也用它，故为 internal。</summary>
+    internal static string StatusText(EnvironmentInfoStatus status) => status switch
     {
         EnvironmentInfoStatus.Ok => "ok",
         EnvironmentInfoStatus.Partial => "partial",

@@ -1,6 +1,7 @@
 /* 项目配置视图（SPA 视图模块）。
    负责：项目列表、项目字段、环境 tabs、环境连接配置、审计配置的读写。
    数据流：GET /admin/api/config → 缓存完整 config → 表单编辑 → PUT /admin/api/config（全量）。
+   另只读展示后台采集的数据库实际信息（GET /admin/api/environment-info）：单独存放，不进编辑状态，本页不触发采集。
    视图接口：mount(container) / onEnter() / onLeave() / save() / reload()
    公共能力（toast/confirm/busy/转义/去重）来自 window.adminUi。 */
 (function () {
@@ -11,6 +12,18 @@
     selectedEnvironment: 0
   };
   let el = null; // mount 后填充
+
+  // 数据库实际信息（只读展示）：单独存放，不进 state.config——
+  // state.config.projects 同时用于未保存判定与保存请求体，混进去会被当成"未保存修改"并随保存发回后端。
+  // rendered 记上次写入 DOM 的内容，轮询重取时内容没变就不重写（不闪、不重复播报）。
+  const envInfo = { items: null, failed: false, loading: false, timer: 0, pollStartedAt: 0, rendered: '' };
+  // 视图在前台时才取数：离开页面后不再发请求（保存后的延迟取数可能落在切走之后）
+  let viewActive = false;
+  const ENV_INFO_POLL_MS = 2000;
+  // 单次采集预算 = 建连超时 + 15 秒，全局并发 4，一次改多个环境要排队；满 2 分钟仍在途就停止轮询
+  const ENV_INFO_POLL_MAX_MS = 120000;
+  // 保存后服务端要等配置文件监听去抖才热重载，之后才为新环境发起采集；保存刚返回时取的快照里还没有新环境
+  const ENV_INFO_SAVE_REFRESH_MS = 1000;
 
   // dirty 追踪：保存最近一次「已落库」的 projects 快照（JSON 字符串）。
   // syncFormToState 后比较当前 projects 与快照，不同即视为有未保存修改。
@@ -154,6 +167,16 @@
               </div>
 
               <div id="testConnectionResult" class="connection-test hidden" role="status"></div>
+
+              <!-- 数据库实际信息：后台采集结果的只读展示，对应已保存的配置；本页只读取、不触发采集 -->
+              <section id="environmentInfo" class="env-info" aria-label="数据库实际信息">
+                <div class="env-info__head">
+                  <span class="env-info__title">数据库实际信息</span>
+                  <span id="environmentInfoTime" class="muted"></span>
+                </div>
+                <div id="environmentInfoBody" class="env-info__body" role="status"></div>
+                <small>后台自动采集，对应已保存的连接配置；打开本页不会触发采集。</small>
+              </section>
 
               <div id="productionWarning" class="warning hidden" role="status">
                 当前环境已标记为生产环境。保存不会再要求输入项目名确认，
@@ -336,6 +359,7 @@
       'defaultEnvironment', 'requiresVpn', 'copyProjectBtn', 'deleteProjectBtn', 'addEnvironmentBtn',
       'environmentTabs', 'environmentEditor', 'deleteEnvironmentBtn',
       'testConnectionBtn', 'testConnectionResult',
+      'environmentInfo', 'environmentInfoTime', 'environmentInfoBody',
       'productionWarning', 'allowWriteWarning', 'blockFuzzyMatchWarning', 'environmentName', 'environmentNameHelp', 'environmentDisplayName',
       'environmentKeyToggle', 'environmentKeyList',
       'databaseType', 'isProduction', 'allowWrite', 'blockFuzzyMatch', 'maxRows', 'commandTimeout',
@@ -407,6 +431,9 @@
     bindProject();
     renderEnvironmentTabs();
     bindEnvironment();
+    // 实际信息块：先用已有快照渲染，再后台重取。进入页面、切换项目 / 环境、保存成功都经过 render
+    renderEnvInfo();
+    loadEnvInfo();
   }
 
   function renderProjectList() {
@@ -696,6 +723,8 @@
           p.environments.some(e => e.originalName && e.originalName !== e.name));
       state.config = result.config;
       render();
+      // 这次取的快照里还没有新环境：稍后再取一次，新环境要么在采（进入轮询），要么已采完
+      setTimeout(loadEnvInfo, ENV_INFO_SAVE_REFRESH_MS);
       markClean();
       window.adminUi.showToast(
         `保存成功，备份：${result.backupName}${keyRenamed ? '；注意：key 已变更，MCP 调用需使用新 key' : ''}`);
@@ -815,6 +844,132 @@
       el.testConnectionResult.textContent = `测试失败：${error.message}`;
     } finally {
       el.testConnectionBtn.disabled = false;
+    }
+  }
+
+  // ───────── 数据库实际信息（只读展示，本页不触发采集） ─────────
+
+  /**
+   * 当前选中环境对应的快照条目。按已保存的 key（originalName）查：
+   * 页面新建、未保存的项目 / 环境 originalName 为 null，查不到；在表单里改了名但没保存时仍指向旧的 key。
+   */
+  function findEnvInfoItem(project, env) {
+    if (!envInfo.items || !project?.originalName || !env?.originalName) {
+      return null;
+    }
+    return envInfo.items.find(
+      item => item.project === project.originalName && item.environment === env.originalName
+    ) || null;
+  }
+
+  /** 展示块的文案：{ time, html }。文字一律转义——字段值来自数据库，可能含 HTML 特殊字符。 */
+  function buildEnvInfoText(project, env) {
+    const escape = window.adminUi.escapeHtml;
+    if (!project.originalName || !env.originalName) {
+      return { time: '', html: '<p class="env-info__state">尚未保存，保存后开始采集</p>' };
+    }
+    const item = findEnvInfoItem(project, env);
+    if (!item) {
+      // 请求失败且该环境没有可显示的内容时提示读取失败；有上一次的内容时上面能查到，照常显示
+      return envInfo.failed
+        ? { time: '', html: '<p class="env-info__state">读取失败</p>' }
+        : { time: '', html: '<p class="env-info__state">读取中…</p>' };
+    }
+
+    // 没有可展示的记录（从未采集，或连接配置改过还没重采）时不带时间
+    const collected = item.status !== 'pending' && item.collectedAt;
+    const time = collected ? `采集于 ${collected}${item.inFlight ? ' · 刷新中…' : ''}` : '';
+    if (item.status === 'pending') {
+      return { time, html: `<p class="env-info__state">${item.inFlight ? '采集中…' : '尚未采集'}</p>` };
+    }
+    if (item.status === 'failed') {
+      // 记录被手改等原因可能没有失败类别，此时只显示"采集失败"
+      const reason = item.error ? `：${escape(item.error)}` : '';
+      return {
+        time,
+        html: `<p class="env-info__state env-info__state--fail">采集失败${reason}</p>`
+      };
+    }
+
+    const facts = item.facts
+      .map(
+        fact =>
+          `<span class="env-info__item"><span class="env-info__label">${escape(fact.label)}</span><span class="env-info__value">${escape(fact.value)}</span></span>`
+      )
+      .join('');
+    const missing = item.partial
+      .map(group => (group.reason ? `${escape(group.label)}（${escape(group.reason)}）` : escape(group.label)))
+      .join('、');
+    const partialLine = missing ? `<p class="env-info__partial">未取到：${missing}</p>` : '';
+    return { time, html: `<div class="env-info__grid">${facts}</div>${partialLine}` };
+  }
+
+  /** 按快照渲染当前选中环境；内容与上次相同就不重写 DOM（轮询时不闪、不重复播报）。 */
+  function renderEnvInfo() {
+    const project = activeProject();
+    const env = activeEnvironment();
+    if (!project || !env) {
+      return;
+    }
+    const { time, html } = buildEnvInfoText(project, env);
+    const content = `${time}\u0000${html}`;
+    if (envInfo.rendered === content) {
+      return;
+    }
+    envInfo.rendered = content;
+    el.environmentInfoTime.textContent = time;
+    el.environmentInfoBody.innerHTML = html;
+  }
+
+  /** 取一份快照并重新渲染；同一时刻只允许一个请求在途，离开页面后不再取。 */
+  async function loadEnvInfo() {
+    if (!viewActive || envInfo.loading) {
+      return;
+    }
+    envInfo.loading = true;
+    try {
+      const body = await window.adminApi.requestJson('/admin/api/environment-info');
+      envInfo.items = body.items || [];
+      envInfo.failed = false;
+    } catch (error) {
+      // 失败要上报，但不打断页面：保留上一次的快照，由 renderEnvInfo 决定显示旧内容还是"读取失败"
+      envInfo.failed = true;
+      console.error('加载数据库实际信息失败：', error);
+    } finally {
+      envInfo.loading = false;
+    }
+    // 请求还没返回时用户可能已切走（如"保存并离开"）：回来之前不再渲染、不再起轮询
+    if (!viewActive) {
+      return;
+    }
+    renderEnvInfo();
+    syncEnvInfoPolling();
+  }
+
+  /** 显示的环境有采集在途（由 agent 取用或配置变更发起）时轮询；不在途、满上限或离开页面时停止。 */
+  function syncEnvInfoPolling() {
+    const item = findEnvInfoItem(activeProject(), activeEnvironment());
+    if (!item || !item.inFlight) {
+      stopEnvInfoPolling();
+      return;
+    }
+    if (envInfo.timer) {
+      return;
+    }
+    envInfo.pollStartedAt = Date.now();
+    envInfo.timer = setInterval(() => {
+      if (Date.now() - envInfo.pollStartedAt >= ENV_INFO_POLL_MAX_MS) {
+        stopEnvInfoPolling();
+      } else if (!document.hidden) {
+        loadEnvInfo();
+      }
+    }, ENV_INFO_POLL_MS);
+  }
+
+  function stopEnvInfoPolling() {
+    if (envInfo.timer) {
+      clearInterval(envInfo.timer);
+      envInfo.timer = 0;
     }
   }
 
@@ -1187,9 +1342,12 @@
       container.innerHTML = template();
       el = collectElements(document);
       bindEvents(document);
+      // DOM 是新的：清掉"上次写入内容"标记，否则 onEnter 的 render 会以为内容已在页面上而不写
+      envInfo.rendered = '';
     },
 
     onEnter() {
+      viewActive = true;
       if (!state.config) {
         loadConfig();
       } else {
@@ -1200,6 +1358,9 @@
 
     /** 切走前同步表单到内存 state，保留未保存的编辑内容。 */
     onLeave() {
+      // 切走后没人看：不再取数，在途轮询随之停止；切回来时 render 会重新取数并按需再起
+      viewActive = false;
+      stopEnvInfoPolling();
       syncFormToState();
     },
 

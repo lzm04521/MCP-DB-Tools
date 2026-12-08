@@ -137,6 +137,44 @@ public sealed class EnvironmentInfoService : IDisposable
         return entry.Value;
     }
 
+    /// <summary>
+    /// 只读快照：当前配置里每个环境的视图、库类型与是否有采集在途，供 Admin 页面展示。
+    /// 视图与取用走同一个新鲜度判定（无记录或连接配置已变更 → Pending，不带旧记录的任何字段）；
+    /// 与取用不同，这里判定为需要重采也不发起采集。只读内存：不读文件、不连库、不写日志。
+    /// </summary>
+    public IReadOnlyDictionary<EnvKey, (DatabaseType Type, EnvironmentInfoView View, bool InFlight)> Snapshot()
+    {
+        // 读配置、算指纹都在锁外：锁内只查表，不占取用与采集收尾也要用的锁
+        ResolvedConfig config = _configStore.GetResolved();
+        DateTimeOffset now = DateTimeOffset.Now;
+        var targets = new List<(EnvKey Key, DatabaseType Type, string Fingerprint)>();
+        foreach (KeyValuePair<string, ResolvedProject> project in config.Projects)
+        {
+            foreach (KeyValuePair<string, ResolvedDatabase> environment in project.Value.Environments)
+            {
+                ResolvedDatabase db = environment.Value;
+                targets.Add((
+                    new EnvKey(db.ProjectName, db.Environment),
+                    db.Type,
+                    EnvironmentInfoRules.Fingerprint(db.Type, db.ConnectionString)));
+            }
+        }
+
+        var snapshot = new Dictionary<EnvKey, (DatabaseType Type, EnvironmentInfoView View, bool InFlight)>();
+        lock (_syncLock)
+        {
+            foreach ((EnvKey key, DatabaseType type, string fingerprint) in targets)
+            {
+                _records.TryGetValue(key, out EnvironmentInfoRecord? record);
+                snapshot[key] = (
+                    type,
+                    EnvironmentInfoRules.Evaluate(record, fingerprint, now).View,
+                    _inFlight.ContainsKey(key));
+            }
+        }
+        return snapshot;
+    }
+
     /// <summary>退订热重载事件并取消在途采集；不阻塞等待在途任务结束。可重复调用。</summary>
     public void Dispose()
     {
