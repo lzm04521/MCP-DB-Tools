@@ -6,7 +6,7 @@ namespace McpDbTools.Server.Security;
 /// 写操作影响行数预估：UPDATE/DELETE 标准形态 → SELECT COUNT(*) 只读变换。
 /// <para>严格形态匹配、宁拒不猜（与 SqlGuard 哲学一致）：SET 段含括号即拒——
 /// SET 值一旦有子查询，正则无法可靠定位顶层 WHERE（字符串字面量中的括号会破坏配平，
-/// 与 SqlGuard 已知限制同理，不做轻量解析）。</para>
+/// 这里不做轻量解析，一律拒绝）。</para>
 /// <para>仅接受：UPDATE 表 SET ... WHERE ...（SET 段不含括号）、DELETE FROM 表 [WHERE ...]；
 /// 表别名/多表/TOP/LIMIT 修饰/CTE 前缀/INSERT/DDL 一律拒绝（DRYRUN_UNSUPPORTED 由调用方返回）。</para>
 /// <para>WHERE 段整段保留原文（含子查询），不重排不重写。</para>
@@ -25,7 +25,7 @@ public static class WriteImpactEstimator
     public static bool TryBuildCountSql(string sql, out string countSql, out string reason)
     {
         countSql = string.Empty;
-        // 与 SqlGuard 一致的预处理：去注释 + 空白归一（保留原文大小写，WHERE 段原样拼接）
+        // 与 SqlGuard.Normalize（模糊匹配守卫用的那一份）相同的预处理：按正则去注释 + 空白归一，不认字符串字面量（保留原文大小写，WHERE 段原样拼接）
         string normalized = WhitespacePattern.Replace(CommentPattern.Replace(sql, " "), " ").Trim();
 
         Match update = UpdatePattern.Match(normalized);

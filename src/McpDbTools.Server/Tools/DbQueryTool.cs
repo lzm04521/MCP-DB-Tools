@@ -49,7 +49,7 @@ public sealed class DbQueryTool
     [Description("在指定项目环境执行 SQL 并返回结果。写环境可执行 DML/DDL，UPDATE/DELETE 可先用 dryRun 预估影响行数。")]
     public async Task<string> ExecuteQuery(
         [Description("项目名，用 db_list 查")] string project,
-        [Description("单条 SQL 语句")] string sql,
+        [Description("单条 SQL 语句；SQL Server 读语句每张表加 WITH (NOLOCK)，避免和业务写入互相等锁")] string sql,
         [Description("环境名，缺省用项目默认环境")] string? environment = null,
         [Description("最多返回行数（读语句）")] int? limit = null,
         [Description("行编码格式，text（缺省）/tsv/json")] string? format = null,
@@ -245,7 +245,7 @@ public sealed class DbQueryTool
     private async Task<string?> TryBuildErrorAssistAsync(
         string project, string env, ResolvedDatabase db, IDatabaseProvider provider, string sql, QueryResult failed, CancellationToken ct)
     {
-        QueryErrorAssist.ErrorSignal signal = QueryErrorAssist.Classify(db.Type, failed.Error ?? string.Empty);
+        QueryErrorAssist.ErrorSignal signal = QueryErrorAssist.Classify(db.Type, failed.Error ?? string.Empty, failed.VendorErrors);
         if (signal.Kind == QueryErrorAssist.AssistKind.None)
         {
             return null;
@@ -281,7 +281,9 @@ public sealed class DbQueryTool
             return QueryErrorAssist.FormatTableAssist(candidates);
         }
 
-        // InvalidColumn：SQL 提取相关表（≤3），逐表附真实列清单；某表也不存在（查列失败/空）自然跳过
+        // InvalidColumn：SQL 提取相关表（≤3），逐表附真实列清单；某表也不存在（查列失败/空）自然跳过。
+        // Oracle/MySQL 的列清单模板按表名等值匹配：带前缀的表名拆成「用户 + 表名」查询（整串拿去比 table_name 是 0 行）。
+        // Oracle 不带前缀且列清单 0 行时再按同义词试一跳（V$PARAMETER 这类同义词名在 all_tab_columns 里没有对应表）。
         IReadOnlyList<string> tables = QueryErrorAssist.ExtractTableNames(sql);
         if (tables.Count == 0)
         {
@@ -291,30 +293,73 @@ public sealed class DbQueryTool
         var found = new List<(string Table, IReadOnlyList<string> Columns)>();
         foreach (string t in tables)
         {
+            string? owner = null;
+            string table = t;
+            if (db.Type is DatabaseType.Oracle or DatabaseType.MySql)
+            {
+                SchemaTarget target = SchemaTarget.Parse(t);
+                if (!string.IsNullOrWhiteSpace(target.Owner))
+                {
+                    owner = target.Owner;
+                    table = target.Table;
+                }
+            }
+
             QueryResult? cols = await RunAssistQueryAsync(project, env, db, provider,
-                SchemaDialects.ColumnsSql(db.Type), t, $"[assist] {t} 列清单", ct);
+                owner is null ? SchemaDialects.ColumnsSql(db.Type) : SchemaDialects.ColumnsByOwnerSql(db.Type),
+                table, $"[assist] {t} 列清单", ct, owner);
             if (cols is null)
             {
                 break; // 限流/取消：已有部分结果也可用
             }
+
+            if (cols.Success && cols.RowCount == 0 && db.Type == DatabaseType.Oracle && owner is null)
+            {
+                // 列清单查询成功但 0 行：名字可能是同义词，查一次指向并按真实表再取一次列；提示行仍用 SQL 里的原表名。
+                // 查询失败（超时/权限等）不试同义词：辅助永不放大失败，也不把同义词指向的列误报成原表的列
+                QueryResult? synonyms = await RunAssistQueryAsync(project, env, db, provider,
+                    SchemaDialects.OracleSynonymSql, table, $"[assist] {t} 同义词", ct);
+                if (synonyms is null)
+                {
+                    break;
+                }
+                SchemaTarget? redirected = synonyms.Success ? SchemaTarget.FromSynonymRows(synonyms.Rows) : null;
+                if (redirected is not null && !string.IsNullOrWhiteSpace(redirected.Owner))
+                {
+                    // 指向的用户为空白时按真实表查列没有意义（带用户的模板必须有用户），跳过这一跳
+                    cols = await RunAssistQueryAsync(project, env, db, provider,
+                        SchemaDialects.ColumnsByOwnerSql(db.Type), redirected.Table,
+                        $"[assist] {t} 列清单（同义词指向 {redirected.Owner}.{redirected.Table}）", ct, redirected.Owner);
+                    if (cols is null)
+                    {
+                        break;
+                    }
+                }
+            }
+
             if (!cols.Success || cols.RowCount == 0)
             {
                 continue; // 该表不存在（表名也猜错）或列清单为空：跳过
             }
             found.Add((t, cols.Rows.Select(row => row[0]?.ToString() ?? "").Where(s => s.Length > 0).ToList()));
         }
-        return found.Count > 0 ? QueryErrorAssist.FormatColumnAssist(found) : null;
+        return found.Count > 0 ? QueryErrorAssist.FormatColumnAssist(found, signal.BadNames) : null;
     }
 
-    /// <summary>单条辅助元数据查询：同一并发闸门 + [assist] 审计；限流/取消/异常返回 null（辅助永不放大失败）。</summary>
+    /// <summary>
+    /// 单条辅助元数据查询：同一并发闸门 + [assist] 审计；限流/取消/异常返回 null（辅助永不放大失败）。
+    /// owner 非空白时走带用户的模板重载（空白等同没传，与 provider 口径一致）。
+    /// </summary>
     private async Task<QueryResult?> RunAssistQueryAsync(
         string project, string env, ResolvedDatabase db, IDatabaseProvider provider,
-        string sql, string value, string auditLabel, CancellationToken ct)
+        string sql, string value, string auditLabel, CancellationToken ct, string? owner = null)
     {
         try
         {
             await using IAsyncDisposable slot = await _limiter.AcquireAsync(project, env, db, ct);
-            QueryResult r = await provider.ExecuteSchemaQueryAsync(project, db, sql, value, ct);
+            QueryResult r = string.IsNullOrWhiteSpace(owner)
+                ? await provider.ExecuteSchemaQueryAsync(project, db, sql, value, ct)
+                : await provider.ExecuteSchemaQueryAsync(project, db, sql, value, owner, ct);
             _audit.Log(MakeEntry(project, env, db.Type.ToString(), auditLabel, r.RowCount, r.ExecutionTimeMs, r.Success, r.Error));
             return r;
         }

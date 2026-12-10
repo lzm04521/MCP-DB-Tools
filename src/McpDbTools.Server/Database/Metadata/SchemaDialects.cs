@@ -3,8 +3,8 @@ using DatabaseType = McpDbTools.Server.Configuration.DatabaseType;
 
 namespace McpDbTools.Server.Database;
 
-/// <summary>元数据查询段模板：Name 供返回 JSON 分段，Sql 供执行，HasTableParam 标识是否带表名参数。</summary>
-public sealed record SchemaSectionTemplate(string Name, string Sql, bool HasTableParam);
+/// <summary>元数据查询段模板：Name 供返回 JSON 分段，Sql 供执行，HasTableParam 标识是否带表名参数，HasOwnerParam 标识是否带用户参数。</summary>
+public sealed record SchemaSectionTemplate(string Name, string Sql, bool HasTableParam, bool HasOwnerParam = false);
 
 /// <summary>
 /// 四方言元数据 SQL 模板（固定文本，表名过滤一律经 @table 参数化，无标识符拼接）。
@@ -21,6 +21,9 @@ public static class SchemaDialects
 {
     public const string TableParamName = "@table";
 
+    /// <summary>带用户的元数据模板占位符（Oracle 经 provider 改写为 :own）。</summary>
+    public const string OwnerParamName = "@owner";
+
     /// <summary>LIKE 模式值转义（ESCAPE '!' 约定）：!→!!、_→!_，% 保留为通配符。仅含 % 的模糊模式需转义；精确匹配传原值。</summary>
     public static string EscapeLikePattern(string pattern) => pattern.Replace("!", "!!").Replace("_", "!_");
 
@@ -30,12 +33,36 @@ public static class SchemaDialects
         new SchemaSectionTemplate("tables", TablesSql(type), HasTableParam: false),
     };
 
-    /// <summary>单表详情模板（table 非空用）。返回三段 [columns, indexes, foreignKeys]。</summary>
-    public static IReadOnlyList<SchemaSectionTemplate> TableDetail(DatabaseType type) => new[]
+    /// <summary>
+    /// 单表详情模板（table 非空用）。返回三段 [columns, indexes, foreignKeys]。
+    /// Oracle 的三段带用户参数、SQL 与 <see cref="TableDetailByOwner"/> 相同：调用方必须先解析归属（SchemaTarget），
+    /// 没有用户不能按表名直接查；其余方言不带用户参数。
+    /// </summary>
+    public static IReadOnlyList<SchemaSectionTemplate> TableDetail(DatabaseType type)
+        => type == DatabaseType.Oracle
+            ? TableDetailByOwner(type)
+            : new[]
+            {
+                new SchemaSectionTemplate("columns", ColumnsSql(type), HasTableParam: true),
+                new SchemaSectionTemplate("indexes", IndexesSql(type), HasTableParam: true),
+                new SchemaSectionTemplate("foreignKeys", ForeignKeysSql(type), HasTableParam: true),
+            };
+
+    /// <summary>
+    /// 单表详情模板（带用户的版本：owner 非空白时用；Oracle 的 <see cref="TableDetail"/> 返回的也是它）。
+    /// 返回三段 [columns, indexes, foreignKeys]；
+    /// owner 绑定 @owner 且先于 @table。SQL Server 的带前缀表名由现有模板原生支持、
+    /// PostgreSQL 无此需求，调用方对这两方言永远传 owner = null，故不提供（不留走不到的分支）。
+    /// </summary>
+    public static IReadOnlyList<SchemaSectionTemplate> TableDetailByOwner(DatabaseType type) => type switch
     {
-        new SchemaSectionTemplate("columns", ColumnsSql(type), HasTableParam: true),
-        new SchemaSectionTemplate("indexes", IndexesSql(type), HasTableParam: true),
-        new SchemaSectionTemplate("foreignKeys", ForeignKeysSql(type), HasTableParam: true),
+        DatabaseType.Oracle or DatabaseType.MySql => new[]
+        {
+            new SchemaSectionTemplate("columns", ColumnsByOwnerSql(type), HasTableParam: true, HasOwnerParam: true),
+            new SchemaSectionTemplate("indexes", IndexesByOwnerSql(type), HasTableParam: true, HasOwnerParam: true),
+            new SchemaSectionTemplate("foreignKeys", ForeignKeysByOwnerSql(type), HasTableParam: true, HasOwnerParam: true),
+        },
+        _ => throw new NotSupportedException($"不支持的数据库类型（带用户的单表详情）: {type}"),
     };
 
     /// <summary>
@@ -196,7 +223,11 @@ public static class SchemaDialects
         _ => throw new NotSupportedException($"不支持的数据库类型: {type}"),
     };
 
-    /// <summary>单表列清单 SQL（TableDetail 组装用；P1 错误自愈附列清单复用，故 internal）。</summary>
+    /// <summary>
+    /// 单表列清单 SQL（TableDetail 组装 SQL Server / MySQL / PostgreSQL 三段用；P1 错误自愈附列清单复用，故 internal）。
+    /// Oracle 分支是内嵌「选用户」子查询的那份，只供报错自愈用（不做归属解析）；
+    /// 单表详情的 Oracle 列段带用户参数，见 <see cref="ColumnsByOwnerSql"/>。
+    /// </summary>
     internal static string ColumnsSql(DatabaseType type) => type switch
     {
         DatabaseType.SqlServer => """
@@ -214,15 +245,7 @@ public static class SchemaDialects
             WHERE c.object_id = OBJECT_ID(@table)
             ORDER BY c.column_id
             """,
-        DatabaseType.MySql => """
-            SELECT COLUMN_NAME AS column_name, COLUMN_TYPE AS data_type,
-                   CASE WHEN IS_NULLABLE = 'YES' THEN 1 ELSE 0 END AS is_nullable,
-                   COLUMN_DEFAULT AS column_default, COLUMN_COMMENT AS column_comment,
-                   CASE WHEN COLUMN_KEY = 'PRI' THEN 1 ELSE 0 END AS is_primary_key
-            FROM information_schema.COLUMNS
-            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = @table
-            ORDER BY ORDINAL_POSITION
-            """,
+        DatabaseType.MySql => ColumnsSqlForSchema("DATABASE()"),
         DatabaseType.Oracle => """
             SELECT c.column_name, c.data_type,
                    CASE WHEN c.nullable = 'Y' THEN 1 ELSE 0 END AS is_nullable,
@@ -260,6 +283,8 @@ public static class SchemaDialects
         _ => throw new NotSupportedException($"不支持的数据库类型: {type}"),
     };
 
+    // Oracle 的索引段、外键段只有带用户的版本（IndexesByOwnerSql / ForeignKeysByOwnerSql）：
+    // 只按表名过滤会把同名表的多个用户并在一起，所以这两个方法没有 Oracle 分支，TableDetail(Oracle) 也不走它们
     private static string IndexesSql(DatabaseType type) => type switch
     {
         DatabaseType.SqlServer => """
@@ -272,24 +297,7 @@ public static class SchemaDialects
             WHERE i.index_id > 0 AND i.is_disabled = 0 AND i.object_id = OBJECT_ID(@table)
             ORDER BY i.index_id, ic.key_ordinal
             """,
-        DatabaseType.MySql => """
-            SELECT INDEX_NAME AS index_name, CASE WHEN NON_UNIQUE = 0 THEN 1 ELSE 0 END AS is_unique,
-                   CASE WHEN INDEX_NAME = 'PRIMARY' THEN 1 ELSE 0 END AS is_primary,
-                   COLUMN_NAME AS column_name, SEQ_IN_INDEX AS ordinal
-            FROM information_schema.STATISTICS
-            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = @table
-            ORDER BY INDEX_NAME, SEQ_IN_INDEX
-            """,
-        DatabaseType.Oracle => """
-            SELECT i.index_name, CASE WHEN i.uniqueness = 'UNIQUE' THEN 1 ELSE 0 END AS is_unique,
-                   CASE WHEN c.constraint_type = 'P' THEN 1 ELSE 0 END AS is_primary,
-                   ic.column_name, ic.column_position AS ordinal
-            FROM all_indexes i
-            JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name
-            LEFT JOIN all_constraints c ON c.owner = i.owner AND c.index_name = i.index_name AND c.constraint_type = 'P'
-            WHERE i.table_name = UPPER(@table)
-            ORDER BY i.index_name, ic.column_position
-            """,
+        DatabaseType.MySql => IndexesSqlForSchema("DATABASE()"),
         DatabaseType.PostgreSql => """
             SELECT i.relname AS index_name,
                    CASE WHEN ix.indisunique THEN 1 ELSE 0 END AS is_unique,
@@ -318,25 +326,7 @@ public static class SchemaDialects
             WHERE fk.parent_object_id = OBJECT_ID(@table)
             ORDER BY fk.name, pc.column_id
             """,
-        DatabaseType.MySql => """
-            SELECT kcu.CONSTRAINT_NAME AS fk_name, kcu.COLUMN_NAME AS column_name,
-                   kcu.REFERENCED_TABLE_NAME AS ref_table, kcu.REFERENCED_COLUMN_NAME AS ref_column
-            FROM information_schema.KEY_COLUMN_USAGE kcu
-            WHERE kcu.TABLE_SCHEMA = DATABASE() AND kcu.TABLE_NAME = @table
-              AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
-            ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION
-            """,
-        DatabaseType.Oracle => """
-            SELECT ac.constraint_name AS fk_name, acc.column_name,
-                   rc.table_name AS ref_table, rcc.column_name AS ref_column
-            FROM all_constraints ac
-            JOIN all_cons_columns acc ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name
-            JOIN all_constraints rc ON rc.owner = ac.r_owner AND rc.constraint_name = ac.r_constraint_name
-            JOIN all_cons_columns rcc ON rcc.owner = rc.owner AND rcc.constraint_name = rc.constraint_name
-                  AND rcc.position = acc.position
-            WHERE ac.constraint_type = 'R' AND ac.table_name = UPPER(@table)
-            ORDER BY ac.constraint_name, acc.position
-            """,
+        DatabaseType.MySql => ForeignKeysSqlForSchema("DATABASE()"),
         DatabaseType.PostgreSql => """
             SELECT con.conname AS fk_name, a.attname AS column_name,
                    rt.relname AS ref_table, ra.attname AS ref_column
@@ -351,4 +341,119 @@ public static class SchemaDialects
             """,
         _ => throw new NotSupportedException($"不支持的数据库类型: {type}"),
     };
+
+    // ───────── 带用户的模板（使用审计 T5 / T3）：用户已定，作用域用等值参数锁定 ─────────
+
+    /// <summary>带用户的单表列清单 SQL（Oracle/MySQL；其余方言抛 NotSupportedException）。owner 绑定 @owner，先于 @table。</summary>
+    internal static string ColumnsByOwnerSql(DatabaseType type) => type switch
+    {
+        DatabaseType.Oracle => """
+            SELECT c.column_name, c.data_type,
+                   CASE WHEN c.nullable = 'Y' THEN 1 ELSE 0 END AS is_nullable,
+                   c.data_default AS column_default, cc.comments AS column_comment,
+                   CASE WHEN pk.column_name IS NOT NULL THEN 1 ELSE 0 END AS is_primary_key
+            FROM all_tab_columns c
+            LEFT JOIN all_col_comments cc ON cc.owner = c.owner AND cc.table_name = c.table_name AND cc.column_name = c.column_name
+            LEFT JOIN (SELECT ac.owner, ac.table_name, acc.column_name FROM all_constraints ac
+                       JOIN all_cons_columns acc ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name
+                       WHERE ac.constraint_type = 'P') pk
+                  ON pk.owner = c.owner AND pk.table_name = c.table_name AND pk.column_name = c.column_name
+            WHERE c.owner = UPPER(@owner) AND c.table_name = UPPER(@table)
+            ORDER BY c.column_id
+            """,
+        DatabaseType.MySql => ColumnsSqlForSchema(OwnerParamName),
+        _ => throw new NotSupportedException($"不支持的数据库类型（带用户的列清单）: {type}"),
+    };
+
+    private static string IndexesByOwnerSql(DatabaseType type) => type switch
+    {
+        DatabaseType.Oracle => """
+            SELECT i.index_name, CASE WHEN i.uniqueness = 'UNIQUE' THEN 1 ELSE 0 END AS is_unique,
+                   CASE WHEN c.constraint_type = 'P' THEN 1 ELSE 0 END AS is_primary,
+                   ic.column_name, ic.column_position AS ordinal
+            FROM all_indexes i
+            JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name
+            LEFT JOIN all_constraints c ON c.owner = i.owner AND c.index_name = i.index_name AND c.constraint_type = 'P'
+            WHERE i.table_owner = UPPER(@owner) AND i.table_name = UPPER(@table)
+            ORDER BY i.index_name, ic.column_position
+            """,
+        DatabaseType.MySql => IndexesSqlForSchema(OwnerParamName),
+        _ => throw new NotSupportedException($"不支持的数据库类型（带用户的索引清单）: {type}"),
+    };
+
+    private static string ForeignKeysByOwnerSql(DatabaseType type) => type switch
+    {
+        DatabaseType.Oracle => """
+            SELECT ac.constraint_name AS fk_name, acc.column_name,
+                   rc.table_name AS ref_table, rcc.column_name AS ref_column
+            FROM all_constraints ac
+            JOIN all_cons_columns acc ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name
+            JOIN all_constraints rc ON rc.owner = ac.r_owner AND rc.constraint_name = ac.r_constraint_name
+            JOIN all_cons_columns rcc ON rcc.owner = rc.owner AND rcc.constraint_name = rc.constraint_name
+                  AND rcc.position = acc.position
+            WHERE ac.owner = UPPER(@owner) AND ac.constraint_type = 'R' AND ac.table_name = UPPER(@table)
+            ORDER BY ac.constraint_name, acc.position
+            """,
+        DatabaseType.MySql => ForeignKeysSqlForSchema(OwnerParamName),
+        _ => throw new NotSupportedException($"不支持的数据库类型（带用户的外键清单）: {type}"),
+    };
+
+    // ───────── Oracle 归属解析与同义词解析（使用审计 T5 / T3）：表名不带前缀时先查归属，再按用户查详情 ─────────
+
+    /// <summary>
+    /// Oracle 同名表归属查询：按表名统计各 schema 的列数，并标记当前 schema（1）。
+    /// 输出列 schema_name/column_count/is_current；ORDER BY 的键与优先级和 SchemaTarget.SelectRow 相同，
+    /// 但用户名序依赖库排序规则、字符序可以不同，实际选谁以 SchemaTarget.SelectRow 为准。
+    /// </summary>
+    internal static string OracleTableOwnersSql => """
+        SELECT c.owner AS schema_name, COUNT(*) AS column_count,
+               CASE WHEN c.owner = SYS_CONTEXT('USERENV','CURRENT_SCHEMA') THEN 1 ELSE 0 END AS is_current
+        FROM all_tab_columns c
+        WHERE c.table_name = UPPER(@table)
+        GROUP BY c.owner
+        ORDER BY is_current DESC, column_count DESC, c.owner
+        """;
+
+    /// <summary>
+    /// Oracle 同义词查询：只查当前用户的私有同义词与 PUBLIC 同义词，排除指向 dblink 的（不用于元数据查询）。
+    /// 输出列 synonym_owner/schema_name/table_name/db_link，私有同义词排在 PUBLIC 前。
+    /// </summary>
+    internal static string OracleSynonymSql => """
+        SELECT s.owner AS synonym_owner, s.table_owner AS schema_name, s.table_name AS table_name, s.db_link AS db_link
+        FROM all_synonyms s
+        WHERE s.synonym_name = UPPER(@table)
+          AND s.owner IN (USER, 'PUBLIC')
+          AND s.db_link IS NULL
+        ORDER BY CASE WHEN s.owner = USER THEN 0 ELSE 1 END
+        """;
+
+    // MySQL 三段模板接受 schema 限定表达式（DATABASE() 或 @owner），DATABASE() 与带用户版本各调一次，避免两份 SQL 漂移。
+
+    private static string ColumnsSqlForSchema(string schemaExpr) => $"""
+        SELECT COLUMN_NAME AS column_name, COLUMN_TYPE AS data_type,
+               CASE WHEN IS_NULLABLE = 'YES' THEN 1 ELSE 0 END AS is_nullable,
+               COLUMN_DEFAULT AS column_default, COLUMN_COMMENT AS column_comment,
+               CASE WHEN COLUMN_KEY = 'PRI' THEN 1 ELSE 0 END AS is_primary_key
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = {schemaExpr} AND TABLE_NAME = @table
+        ORDER BY ORDINAL_POSITION
+        """;
+
+    private static string IndexesSqlForSchema(string schemaExpr) => $"""
+        SELECT INDEX_NAME AS index_name, CASE WHEN NON_UNIQUE = 0 THEN 1 ELSE 0 END AS is_unique,
+               CASE WHEN INDEX_NAME = 'PRIMARY' THEN 1 ELSE 0 END AS is_primary,
+               COLUMN_NAME AS column_name, SEQ_IN_INDEX AS ordinal
+        FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA = {schemaExpr} AND TABLE_NAME = @table
+        ORDER BY INDEX_NAME, SEQ_IN_INDEX
+        """;
+
+    private static string ForeignKeysSqlForSchema(string schemaExpr) => $"""
+        SELECT kcu.CONSTRAINT_NAME AS fk_name, kcu.COLUMN_NAME AS column_name,
+               kcu.REFERENCED_TABLE_NAME AS ref_table, kcu.REFERENCED_COLUMN_NAME AS ref_column
+        FROM information_schema.KEY_COLUMN_USAGE kcu
+        WHERE kcu.TABLE_SCHEMA = {schemaExpr} AND kcu.TABLE_NAME = @table
+          AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
+        ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION
+        """;
 }

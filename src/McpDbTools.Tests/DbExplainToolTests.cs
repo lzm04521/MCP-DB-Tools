@@ -109,6 +109,72 @@ public class DbExplainToolTests : IDisposable
         Assert.StartsWith("FAIL QUERY_UNHANDLED @erp/dev: 未处理异常: boom", text);
     }
 
+    // ===== db_explain 与 db_query 共用 SqlGuard：字面量剥离与只读过程白名单同样生效 =====
+
+    private const string SqlServerDevConfig =
+        """{"erp":{"defaultEnvironment":"dev","environments":{"dev":{"type":"sqlserver","connectionString":"cs"}}}}""";
+
+    [Fact]
+    public async Task LiteralWithCommentMarker_ReadStatement_ReachesProvider()
+    {
+        var stub = new ExplainStubProvider(DatabaseType.SqlServer);
+        var tool = CreateTool(stub, SqlServerDevConfig);
+
+        await tool.Explain("erp", "SELECT 'a--b' AS x");
+
+        Assert.True(stub.ExplainCalled);
+    }
+
+    [Fact]
+    public async Task CommentMarkerInLiteral_CannotHideLaterStatement_ReturnsSqlBlocked()
+    {
+        var stub = new ExplainStubProvider(DatabaseType.SqlServer);
+        var tool = CreateTool(stub, SqlServerDevConfig);
+
+        string text = await tool.Explain("erp", "SELECT 'a--b'; DROP TABLE t_demo");
+
+        Assert.StartsWith("FAIL SQL_BLOCKED @erp/dev: SQL 包含被阻止的关键字: DROP", text);
+        Assert.False(stub.ExplainCalled);
+    }
+
+    [Fact]
+    public async Task ReadOnly_WhitelistedProcCall_ReachesProvider()
+    {
+        var stub = new ExplainStubProvider(DatabaseType.SqlServer);
+        var tool = CreateTool(stub, SqlServerDevConfig);
+
+        await tool.Explain("erp", "EXEC xp_readerrorlog 0, 1, N'x'");
+
+        Assert.True(stub.ExplainCalled);
+    }
+
+    [Fact]
+    public async Task ReadOnly_ProcNotWhitelisted_ReturnsSqlBlocked()
+    {
+        var stub = new ExplainStubProvider(DatabaseType.SqlServer);
+        var tool = CreateTool(stub, SqlServerDevConfig);
+
+        string text = await tool.Explain("erp", "EXEC master.dbo.xp_regread @rootkey = N'HKLM', @key = N'x'");
+
+        Assert.StartsWith("FAIL SQL_BLOCKED @erp/dev: 只读环境不允许执行: MASTER.DBO.XP_REGREAD。", text);
+        Assert.False(stub.ExplainCalled);
+    }
+
+    private const string OracleDevConfig =
+        """{"erp":{"defaultEnvironment":"dev","environments":{"dev":{"type":"oracle","connectionString":"cs"}}}}""";
+
+    [Fact]
+    public async Task ReadOnly_OracleProcCall_NotSupported_ReturnsSqlBlocked()
+    {
+        var stub = new ExplainStubProvider(DatabaseType.Oracle);
+        var tool = CreateTool(stub, OracleDevConfig);
+
+        string text = await tool.Explain("erp", "CALL pkg.proc()");
+
+        Assert.StartsWith("FAIL SQL_BLOCKED @erp/dev: 只读环境不允许执行过程: PKG.PROC。Oracle 只读环境不开放过程调用，请改用查询语句", text);
+        Assert.False(stub.ExplainCalled);
+    }
+
     /// <summary>db_explain 专用 stub：预设 ExplainAsync 结果 + spy；可注入逃逸异常验证工具层兜底。</summary>
     internal sealed class ExplainStubProvider : IDatabaseProvider
     {
@@ -132,7 +198,11 @@ public class DbExplainToolTests : IDisposable
             => throw new NotSupportedException();
         public Task<IReadOnlyList<SchemaSection>> GetSchemaAsync(string project, ResolvedDatabase db, string? table, CancellationToken ct)
             => throw new NotSupportedException();
+        public Task<IReadOnlyList<SchemaSection>> GetSchemaAsync(string project, ResolvedDatabase db, string? table, string? owner, CancellationToken ct)
+            => GetSchemaAsync(project, db, table, ct);
         public Task<QueryResult> ExecuteSchemaQueryAsync(string project, ResolvedDatabase db, string sql, string paramValue, CancellationToken ct)
             => throw new NotSupportedException();
+        public Task<QueryResult> ExecuteSchemaQueryAsync(string project, ResolvedDatabase db, string sql, string paramValue, string? owner, CancellationToken ct)
+            => ExecuteSchemaQueryAsync(project, db, sql, paramValue, ct);
     }
 }

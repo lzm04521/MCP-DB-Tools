@@ -14,6 +14,12 @@ public enum RowFormat
 }
 
 /// <summary>
+/// 驱动返回的厂商错误（错误号 + 消息）。供错误自愈按错误号分类（SQL Server 207 列名无效、208 对象名无效），
+/// 只做内部分类依据，不进入任何返回格式或审计。
+/// </summary>
+public readonly record struct VendorError(int Number, string Message);
+
+/// <summary>
 /// 查询执行结果。对象层属性供审计/UI 消费（一个不删）；
 /// 序列化投影（字段矩阵见 doc/20260821-MCP返回省token优化.md §3.1，text 档见 doc/20260828-MCP返回text纯文本格式.md）：
 /// Text 档（默认）纯文本——首行状态行 + 表头行 + TSV 数据（分隔符为真实控制字符，无 JSON 转义税）；
@@ -39,6 +45,12 @@ public sealed class QueryResult
     public List<object?[]> Rows { get; init; } = new();
     public string? Error { get; init; }
     public string? ErrorCode { get; init; }
+
+    /// <summary>
+    /// 驱动原始错误列表（SQL Server 等带错误号的库填入）。仅供错误自愈分类，三种返回格式与审计 result_json
+    /// 都是手写投影，不包含此属性。
+    /// </summary>
+    public IReadOnlyList<VendorError> VendorErrors { get; init; } = Array.Empty<VendorError>();
 
     /// <summary>分页请求的实际 offset（仅 offset 分页读请求输出；null=非分页请求，不序列化）。</summary>
     public int? Offset { get; init; }
@@ -235,7 +247,7 @@ public sealed class QueryResult
         sb.Append(' ').Append(FormatElapsed(ExecutionTimeMs));
     }
 
-    private static string FormatElapsed(long ms) =>
+    internal static string FormatElapsed(long ms) =>
         ms < 1000 ? $"{ms}ms" : $"{ms / 1000.0:0.0}s";
 
     /// <summary>小写类型名（与 db_list 一致）；空或 "Unknown"（环境解析失败占位）不输出。</summary>
@@ -313,7 +325,7 @@ public sealed class QueryResult
         Estimated = estimated
     };
 
-    public static QueryResult Fail(string project, string dbType, string error, string errorCode, long elapsedMs = 0, string? environment = null) => new()
+    public static QueryResult Fail(string project, string dbType, string error, string errorCode, long elapsedMs = 0, string? environment = null, IReadOnlyList<VendorError>? vendorErrors = null) => new()
     {
         Success = false,
         Project = project,
@@ -321,7 +333,8 @@ public sealed class QueryResult
         DatabaseType = dbType,
         Error = error,
         ErrorCode = errorCode,
-        ExecutionTimeMs = elapsedMs
+        ExecutionTimeMs = elapsedMs,
+        VendorErrors = vendorErrors ?? Array.Empty<VendorError>()
     };
 
     /// <summary>构造写操作成功结果。IsWrite=true：序列化走写形状（affectedRows）；RowCount 与 AffectedRows 同值供审计/UI 统一取用。</summary>

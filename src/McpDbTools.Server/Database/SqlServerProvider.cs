@@ -15,6 +15,24 @@ public sealed class SqlServerProvider : DatabaseProviderBase
         => new SqlConnection(connectionString);
 
     /// <summary>
+    /// SQL Server 的错误号是可靠的分类依据（207 列名无效、208 对象名无效）：中文实例的消息无法用英文正则识别，
+    /// 故把 SqlException.Errors 逐条带出。非 SqlException 不当作「带了错误号」。
+    /// </summary>
+    internal override IReadOnlyList<VendorError> GetVendorErrors(DbException ex)
+    {
+        if (ex is not SqlException sql)
+        {
+            return Array.Empty<VendorError>();
+        }
+        var errors = new List<VendorError>(sql.Errors.Count);
+        foreach (SqlError error in sql.Errors)
+        {
+            errors.Add(new VendorError(error.Number, error.Message));
+        }
+        return errors;
+    }
+
+    /// <summary>
     /// SQL Server 执行计划：同连接三步 SET SHOWPLAN_ALL ON → ExecuteReader(sql)（不实际执行，返回计划行集）
     /// → finally SET OFF。OFF 必须复位：连接池复用会话级 SET，不复位会污染池中连接（后续查询返回计划而非数据）。
     /// 双保险：SqlClient 归还池化连接时执行 sp_reset_connection 亦会重置 SET 选项；此处 finally 兜异常路径。
@@ -35,8 +53,8 @@ public sealed class SqlServerProvider : DatabaseProviderBase
         }
         catch (DbException ex)
         {
-            // 建连失败：与 ExecuteQueryAsync 骨架一致包装为 QUERY_ERROR，不逃逸
-            return QueryResult.Fail(project, DatabaseType.ToString(), $"执行计划查询错误: {ex.Message}", "QUERY_ERROR", sw.ElapsedMilliseconds, db.Environment);
+            // 建连阶段驱动直接报错（如 Oracle 的 ORA-12154 TNS 解析失败、SQL Server 登录前握手被断开）：归类为建连失败，不逃逸
+            return QueryResult.Fail(project, DatabaseType.ToString(), ConnectFailedMessage(ex.Message, db.RequiresVpn), "QUERY_CONNECT_FAILED", sw.ElapsedMilliseconds, db.Environment);
         }
 
         string[] seq = BuildShowPlanSequence(sql);

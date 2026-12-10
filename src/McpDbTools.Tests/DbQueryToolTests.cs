@@ -107,6 +107,8 @@ public class DbQueryToolTests : IDisposable
         public int LastMaxRows { get; private set; }
         // P1 错误自愈断言用：记录元数据辅助查询 (sql, value)，可注入按 sql 路由的返回结果
         public List<(string Sql, string Value)> SchemaCalls { get; } = new();
+        // P1 错误自愈带用户断言用：记录带 owner 的辅助查询（仍走同一个 SchemaQueryHandler）
+        public List<(string Sql, string Value, string? Owner)> SchemaOwnerCalls { get; } = new();
         public Func<string, string, QueryResult>? SchemaQueryHandler { get; set; }
         public Task<QueryResult> ExecuteSchemaQueryAsync(string project, ResolvedDatabase db, string sql, string paramValue, CancellationToken ct)
         {
@@ -132,6 +134,14 @@ public class DbQueryToolTests : IDisposable
             => Task.FromResult<(bool, long, string?)>((true, 0, null));
         public Task<IReadOnlyList<SchemaSection>> GetSchemaAsync(string project, ResolvedDatabase db, string? table, CancellationToken ct)
             => Task.FromResult<IReadOnlyList<SchemaSection>>(new List<SchemaSection>());
+        public Task<IReadOnlyList<SchemaSection>> GetSchemaAsync(string project, ResolvedDatabase db, string? table, string? owner, CancellationToken ct)
+            => GetSchemaAsync(project, db, table, ct);
+        public Task<QueryResult> ExecuteSchemaQueryAsync(string project, ResolvedDatabase db, string sql, string paramValue, string? owner, CancellationToken ct)
+        {
+            // 先记带用户的调用，再委托原签名：两个列表都要有这一条（断言一次 owner 调用 = 一次实际查询）
+            SchemaOwnerCalls.Add((sql, paramValue, owner));
+            return ExecuteSchemaQueryAsync(project, db, sql, paramValue, ct);
+        }
         public Task<QueryResult> ExplainAsync(string project, ResolvedDatabase db, string sql, CancellationToken ct)
             => Task.FromResult(_result);
     }
@@ -387,8 +397,12 @@ public class DbQueryToolTests : IDisposable
             => Task.FromResult<(bool, long, string?)>((false, 0, _ex.Message));
         public Task<IReadOnlyList<SchemaSection>> GetSchemaAsync(string project, ResolvedDatabase db, string? table, CancellationToken ct)
             => Task.FromException<IReadOnlyList<SchemaSection>>(_ex);
+        public Task<IReadOnlyList<SchemaSection>> GetSchemaAsync(string project, ResolvedDatabase db, string? table, string? owner, CancellationToken ct)
+            => GetSchemaAsync(project, db, table, ct);
         public Task<QueryResult> ExecuteSchemaQueryAsync(string project, ResolvedDatabase db, string sql, string paramValue, CancellationToken ct)
             => Task.FromException<QueryResult>(_ex);
+        public Task<QueryResult> ExecuteSchemaQueryAsync(string project, ResolvedDatabase db, string sql, string paramValue, string? owner, CancellationToken ct)
+            => ExecuteSchemaQueryAsync(project, db, sql, paramValue, ct);
         public Task<QueryResult> ExplainAsync(string project, ResolvedDatabase db, string sql, CancellationToken ct)
             => Task.FromException<QueryResult>(_ex);
     }
@@ -733,10 +747,63 @@ public class DbQueryToolTests : IDisposable
         string text = await tool.ExecuteQuery("erp", "SELECT id, usr_nme FROM T_USERS");
 
         Assert.StartsWith("FAIL QUERY_ERROR @erp/dev: Invalid column name 'usr_nme'", text);
-        Assert.Contains("表 T_USERS 列: ID, USER_NAME", text);
+        Assert.Contains("表 T_USERS 列: USER_NAME, ID", text); // 按与 usr_nme 的相近度排序后 USER_NAME 在前
         (string sql, string value) = Assert.Single(spy.SchemaCalls);
         Assert.Equal("T_USERS", value); // 列清单模板按表名参数化查
         Assert.Contains("@table", sql);
+    }
+
+    [Fact]
+    public async Task ErrorAssist_SqlServer_ChineseMessage_WithVendorErrors_AppendsColumns()
+    {
+        var fail = QueryResult.Fail("erp", "SqlServer", "列名 'usr_nme' 无效。", "QUERY_ERROR", 10, "dev",
+            new[] { new VendorError(207, "列名 'usr_nme' 无效。") });
+        var stub = new StubProvider(fail, DatabaseType.SqlServer)
+        {
+            SchemaQueryHandler = (_, _) => QueryResult.Ok("erp", "SqlServer",
+                new List<string> { "column_name" }, new List<object?[]> { new object?[] { "ID" }, new object?[] { "USER_NAME" } }, 1000, false, 2, "dev"),
+        };
+        var (tool, _) = CreateToolWithStub(stub, DevSqlServerConfig);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT id, usr_nme FROM T_USERS");
+
+        Assert.StartsWith("FAIL QUERY_ERROR @erp/dev: 列名 'usr_nme' 无效。", text);
+        Assert.Contains("表 T_USERS 列: USER_NAME, ID", text); // 已按相近度排序：USER_NAME 对 usr_nme 是 0.78，ID 是 0
+    }
+
+    [Fact]
+    public async Task ErrorAssist_SqlServer_ChineseInvalidObject_WithVendorErrors_AppendsSimilarTables()
+    {
+        var fail = QueryResult.Fail("erp", "SqlServer", "对象名 'T_USR' 无效。", "QUERY_ERROR", 10, "dev",
+            new[] { new VendorError(208, "对象名 'T_USR' 无效。") });
+        var stub = new StubProvider(fail, DatabaseType.SqlServer)
+        {
+            SchemaQueryHandler = (_, _) => QueryResult.Ok("erp", "SqlServer",
+                new List<string> { "schema_name", "table_name" }, new List<object?[]> { new object?[] { "dbo", "T_USERS" } }, 1000, false, 1, "dev"),
+        };
+        var (tool, _) = CreateToolWithStub(stub, DevSqlServerConfig);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT * FROM T_USR");
+
+        Assert.Contains("相近表: T_USERS", text);
+    }
+
+    [Fact]
+    public async Task ErrorAssist_RanksColumnsByBadName()
+    {
+        var fail = QueryResult.Fail("erp", "Oracle", "ORA-00904: \"TYPE\": invalid identifier", "QUERY_ERROR", 10, "dev");
+        List<object?[]> rows = Enumerable.Range(1, 20).Select(i => (object?[])new object?[] { $"C{i}" })
+            .Append(new object?[] { "TYPE_" }).ToList();
+        var stub = new StubProvider(fail, DatabaseType.Oracle)
+        {
+            SchemaQueryHandler = (_, _) => QueryResult.Ok("erp", "Oracle", new List<string> { "column_name" }, rows, 1000, false, rows.Count, "dev"),
+        };
+        var (tool, _) = CreateToolWithStub(stub, DevOracleConfig);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT TYPE FROM T_WO");
+
+        Assert.Contains("表 T_WO 列: TYPE_, C1, C2", text);
+        Assert.Contains("完整清单用 db_schema(table=T_WO)）", text);
     }
 
     [Fact]
@@ -788,6 +855,169 @@ public class DbQueryToolTests : IDisposable
         string text = await tool.ExecuteQuery("erp", "SELECT x FROM t1");
 
         Assert.Equal("FAIL QUERY_ERROR @erp/dev: Unknown column 'x' in 'field list'", text);
+    }
+
+    private const string DevMySqlConfig =
+        """{"erp":{"defaultEnvironment":"dev","environments":{"dev":{"type":"mysql","connectionString":"cs"}}}}""";
+
+    private const string DevPostgreSqlConfig =
+        """{"erp":{"defaultEnvironment":"dev","environments":{"dev":{"type":"postgresql","connectionString":"cs"}}}}""";
+
+    [Fact]
+    public async Task ErrorAssist_Oracle_PrefixedTable_QueriesColumnsByOwner()
+    {
+        var fail = QueryResult.Fail("erp", "Oracle", "ORA-00904: \"REMARK\": invalid identifier", "QUERY_ERROR", 10, "dev");
+        var stub = new StubProvider(fail, DatabaseType.Oracle)
+        {
+            // 两个列名与猜错的名字 REMARK 没有共同字符，相近度都是 0：Task 6 加入排序后并列、保持自然顺序，这条断言不用改
+            SchemaQueryHandler = (_, _) => QueryResult.Ok("erp", "Oracle",
+                new List<string> { "column_name" },
+                new List<object?[]> { new object?[] { "ID" }, new object?[] { "QTY" } }, 1000, false, 2, "dev"),
+        };
+        var (tool, spy) = CreateToolWithStub(stub, DevOracleConfig);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT REMARK FROM APP_A.WO WHERE NO = 'X'");
+
+        Assert.Contains("表 APP_A.WO 列: ID, QTY", text); // 以前拿 "APP_A.WO" 整串去比 table_name，0 行、没有提示
+        Assert.Single(spy.SchemaCalls); // 只发一次带用户的列清单，没有额外的不带用户查询
+        (string sql, string value, string? owner) = Assert.Single(spy.SchemaOwnerCalls);
+        Assert.Contains("c.owner = UPPER(@owner)", sql);
+        Assert.Equal("WO", value);
+        Assert.Equal("APP_A", owner);
+    }
+
+    [Fact]
+    public async Task ErrorAssist_MySql_PrefixedTable_QueriesColumnsBySchema()
+    {
+        var fail = QueryResult.Fail("erp", "MySql", "Unknown column 'x' in 'field list'", "QUERY_ERROR", 10, "dev");
+        var stub = new StubProvider(fail, DatabaseType.MySql)
+        {
+            SchemaQueryHandler = (_, _) => QueryResult.Ok("erp", "MySql",
+                new List<string> { "column_name" }, new List<object?[]> { new object?[] { "ID" } }, 1000, false, 1, "dev"),
+        };
+        var (tool, spy) = CreateToolWithStub(stub, DevMySqlConfig);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT x FROM app.t1");
+
+        Assert.Contains("表 app.t1 列: ID", text);
+        (string sql, string value, string? owner) = Assert.Single(spy.SchemaOwnerCalls);
+        Assert.Contains("TABLE_SCHEMA = @owner", sql); // MySQL 带用户的列清单按库名等值过滤
+        Assert.Equal("t1", value);
+        Assert.Equal("app", owner);
+    }
+
+    [Fact]
+    public async Task ErrorAssist_SqlServer_PrefixedTable_PassesQualifiedNameAsIs()
+    {
+        var fail = QueryResult.Fail("erp", "SqlServer", "Invalid column name 'usr_nme'", "QUERY_ERROR", 10, "dev");
+        var stub = new StubProvider(fail, DatabaseType.SqlServer)
+        {
+            SchemaQueryHandler = (_, _) => QueryResult.Ok("erp", "SqlServer",
+                new List<string> { "column_name" }, new List<object?[]> { new object?[] { "ID" } }, 1000, false, 1, "dev"),
+        };
+        var (tool, spy) = CreateToolWithStub(stub, DevSqlServerConfig);
+
+        await tool.ExecuteQuery("erp", "SELECT usr_nme FROM dbo.T_USERS");
+
+        (_, string value) = Assert.Single(spy.SchemaCalls); // OBJECT_ID 原生支持 schema.table，不带用户参数
+        Assert.Equal("dbo.T_USERS", value);
+        Assert.Empty(spy.SchemaOwnerCalls);
+    }
+
+    [Fact]
+    public async Task ErrorAssist_Oracle_SynonymName_RetriesThroughSynonym()
+    {
+        var fail = QueryResult.Fail("erp", "Oracle", "ORA-00904: \"NUM_CPUS\": invalid identifier", "QUERY_ERROR", 10, "dev");
+        var stub = new StubProvider(fail, DatabaseType.Oracle)
+        {
+            SchemaQueryHandler = (sql, value) => sql.Contains("all_synonyms")
+                ? QueryResult.Ok("erp", "Oracle",
+                    new List<string> { "synonym_owner", "schema_name", "table_name", "db_link" },
+                    new List<object?[]> { new object?[] { "PUBLIC", "SYS", "V_$PARAMETER", null } }, 1000, false, 1, "dev")
+                : sql.Contains("c.owner = UPPER(@owner)")
+                    ? QueryResult.Ok("erp", "Oracle",
+                        new List<string> { "column_name" },
+                        new List<object?[]> { new object?[] { "NAME" }, new object?[] { "VALUE" } }, 1000, false, 2, "dev")
+                    : QueryResult.Ok("erp", "Oracle", new List<string> { "column_name" }, new List<object?[]>(), 1000, false, 0, "dev"),
+        };
+        var (tool, spy) = CreateToolWithStub(stub, DevOracleConfig);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT NUM_CPUS FROM V$PARAMETER");
+
+        Assert.Contains("表 V$PARAMETER 列: NAME, VALUE", text);
+        Assert.Equal(new[] { "V$PARAMETER", "V$PARAMETER", "V_$PARAMETER" }, spy.SchemaCalls.Select(c => c.Value));
+        (_, _, string? owner) = Assert.Single(spy.SchemaOwnerCalls);
+        Assert.Equal("SYS", owner);
+    }
+
+    [Fact]
+    public async Task ErrorAssist_Oracle_UnqualifiedTableStillMissing_NoSynonym_NoAssist()
+    {
+        var fail = QueryResult.Fail("erp", "Oracle", "ORA-00904: \"QTY\": invalid identifier", "QUERY_ERROR", 10, "dev");
+        var stub = new StubProvider(fail, DatabaseType.Oracle)
+        {
+            SchemaQueryHandler = (_, _) => QueryResult.Ok("erp", "Oracle", new List<string> { "column_name" }, new List<object?[]>(), 1000, false, 0, "dev"),
+        };
+        var (tool, _) = CreateToolWithStub(stub, DevOracleConfig);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT QTY FROM NO_SUCH_TABLE");
+
+        Assert.Equal("FAIL QUERY_ERROR @erp/dev: ORA-00904: \"QTY\": invalid identifier", text); // 没有提示，原错误原样
+        Assert.Equal(2, stub.SchemaCalls.Count); // 列清单一次 + 同义词一次
+    }
+
+    [Fact]
+    public async Task ErrorAssist_Oracle_ColumnsQueryFails_NoSynonymRetry()
+    {
+        // 列清单查询失败（权限/超时等）不再是「0 行」：不试同义词（辅助永不放大失败，也不误报同义词指向的列）
+        var fail = QueryResult.Fail("erp", "Oracle", "ORA-00904: \"QTY\": invalid identifier", "QUERY_ERROR", 10, "dev");
+        var stub = new StubProvider(fail, DatabaseType.Oracle)
+        {
+            SchemaQueryHandler = (_, _) => QueryResult.Fail("erp", "Oracle", "ORA-01031: insufficient privileges", "QUERY_ERROR", 10, "dev"),
+        };
+        var (tool, spy) = CreateToolWithStub(stub, DevOracleConfig);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT QTY FROM NO_SUCH_TABLE");
+
+        Assert.Equal("FAIL QUERY_ERROR @erp/dev: ORA-00904: \"QTY\": invalid identifier", text); // 没有提示，原错误原样
+        Assert.Single(spy.SchemaCalls); // 只发了列清单一次，没有同义词查询
+    }
+
+    [Fact]
+    public async Task ErrorAssist_Oracle_PrefixedTableEmptyColumns_NoSynonymRetry()
+    {
+        // 带前缀的名字已拆成「用户 + 表名」：列清单 0 行也不做同义词解析（同义词解析只针对不带前缀的名字）
+        var fail = QueryResult.Fail("erp", "Oracle", "ORA-00904: \"QTY\": invalid identifier", "QUERY_ERROR", 10, "dev");
+        var stub = new StubProvider(fail, DatabaseType.Oracle)
+        {
+            SchemaQueryHandler = (_, _) => QueryResult.Ok("erp", "Oracle", new List<string> { "column_name" }, new List<object?[]>(), 1000, false, 0, "dev"),
+        };
+        var (tool, spy) = CreateToolWithStub(stub, DevOracleConfig);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT QTY FROM APP_A.WO");
+
+        Assert.Equal("FAIL QUERY_ERROR @erp/dev: ORA-00904: \"QTY\": invalid identifier", text); // 没有提示，原错误原样
+        Assert.Single(spy.SchemaCalls); // 只有带用户的列清单一次，没有同义词查询
+    }
+
+    [Fact]
+    public async Task ErrorAssist_PostgreSql_PrefixedTable_PassesQualifiedNameAsIs()
+    {
+        // PG 列清单模板按 current_schema() 过滤，带前缀的表名仍原样传入（已知限制，本任务不处理）
+        var fail = QueryResult.Fail("erp", "PostgreSql", "column \"x\" does not exist", "QUERY_ERROR", 10, "dev");
+        var stub = new StubProvider(fail, DatabaseType.PostgreSql)
+        {
+            SchemaQueryHandler = (_, _) => QueryResult.Ok("erp", "PostgreSql",
+                new List<string> { "column_name" }, new List<object?[]> { new object?[] { "ID" } }, 1000, false, 1, "dev"),
+        };
+        var (tool, spy) = CreateToolWithStub(stub, DevPostgreSqlConfig);
+
+        string text = await tool.ExecuteQuery("erp", "SELECT x FROM app.t1");
+
+        Assert.Contains("表 app.t1 列: ID", text);
+        (_, string value) = Assert.Single(spy.SchemaCalls); // 表名原样（可含前缀），不带用户参数
+        Assert.Equal("app.t1", value);
+        Assert.Empty(spy.SchemaOwnerCalls);
     }
 
     public void Dispose()

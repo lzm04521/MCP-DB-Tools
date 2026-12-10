@@ -27,7 +27,7 @@ public static class SqlPaginator
 
     public static OffsetAppendOutcome TryAppend(DatabaseType type, string sql, int offset, int fetch, out string paginated, out string reason)
     {
-        // 与 SqlGuard 一致的规范化：去注释 → 空白归一 → 去尾分号
+        // 与 SqlGuard.Normalize（模糊匹配守卫用的那一份）相同的规范化：按正则去注释 → 空白归一 → 去尾分号；不认字符串字面量
         string cleaned = CommentPattern.Replace(sql, " ");
         string normalized = WhitespacePattern.Replace(cleaned, " ").Trim().TrimEnd(';').Trim();
 

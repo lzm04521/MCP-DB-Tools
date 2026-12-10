@@ -25,7 +25,7 @@ public static class EnvironmentInfoRules
     /// <summary>失败类别：建连超时（QUERY_CONNECT_TIMEOUT）。</summary>
     public const string CategoryConnectTimeout = "连接超时";
 
-    /// <summary>失败类别：必需组建连阶段失败（报错含连接关键字）。</summary>
+    /// <summary>失败类别：必需组建连阶段失败（`QUERY_CONNECT_FAILED`，或报错含连接关键字）。</summary>
     public const string CategoryUnreachable = "连不上";
 
     /// <summary>失败类别：权限不足（permission denied / ORA-00942 等）。</summary>
@@ -123,6 +123,7 @@ public static class EnvironmentInfoRules
 
     /// <summary>
     /// 失败分类（设计文档 5.3）：错误码优先，其次报错文案关键字；只给类别，不透出驱动原始报错。
+    /// 例外：QUERY_CONNECT_FAILED 排在权限关键字之后，报错含权限字样时仍归无权限。
     /// </summary>
     public static string ClassifyFailure(string? errorCode, string? error, bool requiredGroup)
     {
@@ -137,6 +138,12 @@ public static class EnvironmentInfoRules
         if (ContainsAny(error, PermissionKeywords))
         {
             return CategoryNoPermission;
+        }
+        if (errorCode == "QUERY_CONNECT_FAILED")
+        {
+            // 驱动在建连阶段直接报错：必需组才算"连不上"，可选组失败不影响环境可用性。
+            // 排在权限关键字之后：建连报错里带权限字样（如 permission denied for database）说明连得上但账号没权限，归"无权限"更准
+            return requiredGroup ? CategoryUnreachable : CategoryFailed;
         }
         // 仅必需组的连接失败才归为"连不上"；可选组失败不影响环境可用性
         if (requiredGroup && ContainsAny(error, ConnectionKeywords))

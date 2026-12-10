@@ -18,6 +18,11 @@ public sealed class OracleProvider : DatabaseProviderBase
     protected override (string Token, string ParamName) SchemaPlaceholder => (":tbl", ":tbl");
 
     /// <summary>
+    /// 带用户模板的占位符沿用冒号前缀（ODP.NET 只认 : 绑定变量），owner 占位符改写为 :own。
+    /// </summary>
+    protected override (string Token, string ParamName) OwnerSchemaPlaceholder => (":own", ":own");
+
+    /// <summary>
     /// Oracle 执行计划：同连接两条语句——EXPLAIN PLAN FOR（仅硬解析，不执行）写入 PLAN_TABLE，
     /// 再经 DBMS_XPLAN.DISPLAY() 读计划行集。无会话级 SET 状态，无需复位。
     /// 依赖 PLAN_TABLE 存在（现代库默认有）；精简权限账号缺失时由下方 DbException 包装为 QUERY_ERROR，
@@ -39,8 +44,8 @@ public sealed class OracleProvider : DatabaseProviderBase
         }
         catch (DbException ex)
         {
-            // 建连失败（如 ORA-12154 TNS 解析失败）：与 ExecuteQueryAsync 骨架一致包装为 QUERY_ERROR，不逃逸
-            return QueryResult.Fail(project, DatabaseType.ToString(), $"执行计划查询错误: {ex.Message}", "QUERY_ERROR", sw.ElapsedMilliseconds, db.Environment);
+            // 建连阶段驱动直接报错（如 Oracle 的 ORA-12154 TNS 解析失败、SQL Server 登录前握手被断开）：归类为建连失败，不逃逸
+            return QueryResult.Fail(project, DatabaseType.ToString(), ConnectFailedMessage(ex.Message, db.RequiresVpn), "QUERY_CONNECT_FAILED", sw.ElapsedMilliseconds, db.Environment);
         }
 
         (string planSql, string readSql) = BuildExplainStatements(sql);

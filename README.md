@@ -13,7 +13,7 @@
 - **性能护栏**：环境级「禁止全模糊匹配」开关（默认关闭）——开启后 `LIKE '%关键字%'` 这类无法走索引的查询在执行前被拒，避免生产库全表扫描
 - **错误自愈**：猜列名/表名报错时自动附真实列清单或相近表候选，Agent 一轮改对，省无效往返
 - **元数据探索**：`db_schema` 一站式表清单/列/索引/外键/模糊搜索/列名反查，替代手写四方言 `information_schema` SQL
-- **故障友好**：网络不通 15 秒内快速失败并按项目提示"检查 VPN 或网络"，Agent 不再连环盲试白等
+- **故障友好**：网络不通默认 15 秒内快速失败并按项目提示"检查 VPN 或网络"，Agent 不再连环盲试白等
 - **开箱即用**：Windows 安装包双击即用（托盘常驻 + 应用内更新），改配置即时热重载
 
 ## 工作原理
@@ -53,8 +53,8 @@ SQL 安全守卫  SqlGuard：白名单 + 三层黑名单（只读/写池按环�
 - **审计日志**：本地 SQLite 全局记录查询与阻止，支持自动/手动清理；可选记录查询结果（弹窗懒加载查看）
 - **AI 友好返回**：四工具缺省返回 text 纯文本；`db_query` 可传 `format="tsv"/"json"`、`db_list` 可传 `format="json"` 回退结构化 JSON
 - **分页与写影响预估**：`db_query` 支持 `offset` 分页（方言自动拼接、截断时状态行标 `nextOffset` 续翻）与 `dryRun` 预估（UPDATE/DELETE 变换 COUNT 只读查询返回 `~N affected (estimated)`，不执行写）
-- **元数据探索**：`db_schema` 两级按需加载表清单/列/索引/外键（`sample` 可采样）；`table` 含 `%` 模糊搜表名、`column` 按列名反查含该列的表
-- **错误自愈**：猜列名/表名报错（列名无效 / ORA-00904 / ORA-00942 等）时，FAIL 消息自动附相关表真实列清单（去重）或相近表候选；Oracle 同名表多用户下自动限定单一 owner，不再返回重复列
+- **元数据探索**：`db_schema` 两级按需加载表清单/列/索引/外键（`sample` 可采样）；`table` 含 `%` 模糊搜表名、`column` 按列名反查含该列的表；Oracle / MySQL / SQL Server 的 `table` 可带 `用户.表` 前缀，Oracle 的 `V$` 等同义词名可直接查；表不存在返回 `TABLE_NOT_FOUND` 并附相近表
+- **错误自愈**：猜列名/表名报错（列名无效 / ORA-00904 / ORA-00942 等）时，FAIL 消息自动附相关表真实列清单（去重，按与猜错列名的相近程度排序，被截断时提示用 `db_schema` 取完整清单）或相近表候选；SQL Server 按驱动错误号分类，不受报错语言影响；Oracle / MySQL 带 `用户.表` 前缀的表、Oracle 的同义词名（如 `V$SESSION`）也能附列清单；Oracle 同名表多用户下自动限定单一 owner，不再返回重复列
 - **执行计划**：`db_explain` 对只读语句返回执行计划（MySQL/PG EXPLAIN、SQL Server SHOWPLAN 不实际执行、Oracle DBMS_XPLAN）
 - **故障快速失败**：建连超时默认 15 秒（可配），网络断开时先于客户端超时返回 FAIL，并按项目"需要 VPN"标记提示"疑似 VPN 未连接/疑似网络不通，请停止重试"；查询超时默认 120 秒，客户端放弃后不空耗数据库
 - **本机 Admin UI**：浏览器维护 `config.json`，含测试连接、按数据库类型拆解 / 生成连接串的表单弹窗、配置迁移、备份管理、审计查看、全局设置、系统设置与关于页一键更新
@@ -218,7 +218,7 @@ url = "http://127.0.0.1:61123/mcp"
 | 参数          | 类型   | 必填 | 说明                                                                           |
 | ------------- | ------ | ---- | ------------------------------------------------------------------------------ |
 | `project`     | string | 是   | 项目名，对应 `config.json` 中 `databases` 的键                                 |
-| `sql`         | string | 是   | SQL 语句；只读环境仅允许只读操作，写环境另支持 DML/DDL 写操作                  |
+| `sql`         | string | 是   | SQL 语句；只读环境仅允许只读操作，写环境另支持 DML/DDL 写操作；SQL Server 读语句每张表加 `WITH (NOLOCK)` |
 | `environment` | string | 否   | 环境名；未传时使用项目的 `defaultEnvironment`                                  |
 | `limit`       | int    | 否   | 临时限制返回行数，必须为正整数；最终取 `min(limit, maxRows)`，不能突破配置上限 |
 | `format`      | string | 否   | 返回格式三档：缺省 `text` 纯文本（见下方示例）；`"tsv"` JSON 壳 + `rowset`；`"json"` JSON 壳 + `rows` 二维数组 |
@@ -238,18 +238,20 @@ Id	Name	CreatedAt
 
 `format="tsv"` 返回 JSON 壳（`columns` + `rowset`，字段含 `rowCount`/`truncated`），`format="json"` 时 `rowset` 替换为 `rows` 二维数组——两档为结构化回退，适合程序化消费。
 
-错误以 FAIL 状态行（text 缺省）或结构化 JSON（tsv/json 档）返回，不抛到协议层；猜列名/表名类错误（`QUERY_ERROR`）的消息会自动附相关表真实列清单（`表 X 列: ...`，已去重）或相近表候选（`相近表: ...`）。常见错误码：
+错误以 FAIL 状态行（text 缺省）或结构化 JSON（tsv/json 档）返回，不抛到协议层；猜列名/表名类错误（`QUERY_ERROR`）的消息会自动附相关表真实列清单（`表 X 列: ...`，已去重，按与猜错列名的相近程度排序；被截断时结尾为 `…（共 N 列，完整清单用 db_schema(table=X)）`，`X` 用 SQL 里的写法，带前缀就带前缀）或相近表候选（`相近表: ...`）。SQL Server 按驱动错误号分类，不受报错语言影响；Oracle / MySQL 带 `用户.表` 前缀的表、Oracle 的同义词名（如 `V$SESSION`）也能附列清单（PostgreSQL 带前缀的表不附）。常见错误码：
 
 | 错误码                  | 说明                                 |
 | ----------------------- | ------------------------------------ |
 | `PROJECT_NOT_FOUND`     | 项目不存在                           |
 | `ENVIRONMENT_REQUIRED`  | 未指定环境且无默认环境               |
 | `ENVIRONMENT_NOT_FOUND` | 环境不存在                           |
+| `TABLE_NOT_FOUND`      | `db_schema` 指定的表不存在或当前账号无权查看（附相近表） |
 | `SQL_BLOCKED`           | SQL 被安全守卫阻止                   |
 | `FUZZY_MATCH_BLOCKED`   | 环境开启「禁止全模糊匹配」，SQL 含首字符为通配符的 LIKE 或 INSTR / CHARINDEX 等包含匹配 |
 | `SQL_PARSE_ERROR`       | SQL 为空或无法识别首关键字           |
 | `RATE_LIMITED`          | 并发达上限，排队等待超时             |
 | `QUERY_CONNECT_TIMEOUT` | 建立连接超时（默认 15 秒内快速失败；消息按项目"需要 VPN"标记提示检查 VPN 或网络，并建议停止重试）|
+| `QUERY_CONNECT_FAILED`  | 连接数据库失败（驱动在建连阶段直接报错，不是超时）；消息带驱动原始报错，同样按项目"需要 VPN"标记提示检查 VPN 或网络，并建议停止重试 |
 | `QUERY_TIMEOUT`         | 查询执行超时（超过 `commandTimeout`，默认 120 秒）|
 | `QUERY_ERROR`           | 数据库执行错误                       |
 | `PARAMETER_ERROR`       | 参数冲突：offset 用于写语句、dryRun 用于读语句、dryRun 组合 limit/offset、多语句或自带分页/锁子句等 |
@@ -264,11 +266,11 @@ Id	Name	CreatedAt
 | ------------- | ------ | ---- | ---------------------------------------------------------- |
 | `project`     | string | 是   | 项目名                                                     |
 | `environment` | string | 否   | 环境名；未传时使用项目的 `defaultEnvironment`              |
-| `table`       | string | 否   | 表名（可带 `schema.table` 前缀），仅允许常规标识符字符；**含 `%` 时转为表名模糊搜索**（`%` 通配、`_` 按字面） |
+| `table`       | string | 否   | 表名（可带 `用户.表` 前缀；Oracle、MySQL、SQL Server 支持，PostgreSQL 暂不支持），仅允许常规标识符字符；**含 `%` 时转为表名模糊搜索**（`%` 通配、`_` 按字面） |
 | `column`      | string | 否   | 按列名反查含该列的表（返回 schema/表名/列名三列）；可含 `%` 模糊；与 `table` / `sample` 互斥 |
-| `sample`      | int    | 否   | >0 时附 `SELECT *` 采样前 N 行（需配合精确 `table`，取 `min(sample, maxRows)`） |
+| `sample`      | int    | 否   | >0 时附 `SELECT *` 采样前 N 行（需配合精确 `table`，服务端限行取 `min(sample, maxRows)`；SQL Server 带 `WITH (NOLOCK)`，环境禁用了 `NOLOCK` 或 `WITH` 时不加）；采样失败不影响结构信息，末尾加一行 `提示: 采样失败: …`；Oracle 所属用户名不是常规标识符时不采样，末尾加一行 `提示: 未采样：所属用户名不是常规标识符` |
 
-返回 text 纯文本：首行状态行 `OK tables @项目/环境 (类型)`（单表模式为 `table=名`，模糊搜索为 `tables~模式`，列名反查为 `column=名`），其后每段以 `# 段名 (行数)` 起始 + 列名行 + TSV 数据（段体与 `db_query` 同一编码）：表清单/模糊搜索模式单段 `tables`；单表模式三段 `columns` / `indexes` / `foreignKeys`，sample 时追加 `sample` 段；列名反查单段 `matches`。说明：Oracle 对象名以大写存储（模板内部按 `UPPER` 匹配），`all_*` 视图仅返回当前用户有权限可见的对象；同名表存在于多个用户下时，列/索引/外键段自动限定单一 owner（当前登录用户优先，否则取列数最多的用户），不返回跨用户重复列。各库行数为统计信息估算值，非精确计数。
+返回 text 纯文本：首行状态行 `OK tables @项目/环境 (类型) {耗时}`（末尾的 `{耗时}` 是整个调用的总耗时，格式同 `db_query`；单表模式为 `table=名`，模糊搜索为 `tables~模式`，列名反查为 `column=名`），其后每段以 `# 段名 (行数) {耗时}` 起始 + 列名行 + TSV 数据（段体与 `db_query` 同一编码）：表清单/模糊搜索模式单段 `tables`；单表模式三段 `columns` / `indexes` / `foreignKeys`，sample 时追加 `sample` 段；列名反查单段 `matches`。段头的 `{耗时}` 是该段查询自己的用时（不含建连；`sample` 段例外，含自己的建连），如 `# columns (22) 4.1s`；该段被截断时段头行尾附 `[truncated]`。说明：Oracle 对象名以大写存储（模板内部按 `UPPER` 匹配），`all_*` 视图仅返回当前用户有权限可见的对象；同名表存在于多个用户下时，列/索引/外键段自动限定单一 owner（当前 schema 优先，否则取列数最多的用户，并在末尾加一行说明），不返回跨用户重复列；查不到返回 `TABLE_NOT_FOUND` 并附相近表。所有段之后可能出现的 `提示:` 行一共四种，按出现顺序：同名表多用户（`提示: 表 X 在多个用户下存在（…），当前账号默认 schema 下没有，已显示 …`）、同义词（`提示: X 是同义词，已按 用户.表 查询`）、采样失败（`提示: 采样失败: …`）/ 未采样（`提示: 未采样：所属用户名不是常规标识符`）。各库行数为统计信息估算值，非精确计数。
 
 ### db_explain
 
@@ -394,17 +396,19 @@ Id	Name	CreatedAt
 
 **白名单（按数据库类型）**：
 
-- 通用：`SELECT`、`WITH`（CTE）、`EXEC` / `EXECUTE`
-- MySQL 额外：`CALL`、`SHOW`、`DESCRIBE` / `DESC`、`EXPLAIN`
-- Oracle 额外：`CALL`、`DESCRIBE` / `DESC`
-- SQL Server 额外：`sp_help`、`sp_tables`、`sp_columns` 等系统存储过程
-- PostgreSQL 额外：`CALL`、`EXPLAIN`、`SHOW`、`TABLE`、`VALUES`（不含 `EXECUTE`：PG 中为执行 prepared statement，动态 SQL 语义，风险高）
+- 通用：`SELECT`、`WITH`（CTE）
+- MySQL 额外：`SHOW`、`DESCRIBE` / `DESC`、`EXPLAIN`
+- Oracle 额外：`DESCRIBE` / `DESC`
+- SQL Server 额外：`EXEC` / `EXECUTE`（只读环境仅限下述只读诊断过程）、`DBCC`（仅只读诊断子命令）、`sp_help`、`sp_tables`、`sp_columns` 等系统存储过程
+- PostgreSQL 额外：`EXPLAIN`、`SHOW`、`TABLE`、`VALUES`（不含 `EXECUTE`：PG 中为执行 prepared statement，动态 SQL 语义，风险高）
 
-**黑名单**：`DROP`、`DELETE`、`UPDATE`、`INSERT`、`ALTER`、`CREATE`、`TRUNCATE`、`MERGE`、`GRANT`、`REVOKE` 等，外加按类型和环境追加的关键字。
+**只读环境的过程调用**：只放行一组内置的只读诊断过程，按过程名的最后一段匹配、不校验所属库与架构：`sp_columns`、`sp_databases`、`sp_enum_errorlogs`、`sp_help`、`sp_helpdb`、`sp_helpfile`、`sp_helptext`、`sp_pkeys`、`sp_readerrorlog`、`sp_spaceused`、`sp_tables`、`sp_who`、`sp_who2`、`xp_enum_errorlogs`、`xp_readerrorlog`。其余过程、动态 SQL（`EXEC ('…')`）、变量、`EXECUTE AS`、四段名与 `AT` 子句（转到链接服务器）、过程组写法（`EXEC sp_help;2`，`;2` 指同名过程的另一个成员）一律拒绝；Oracle / MySQL / PostgreSQL 的只读环境不开放过程调用。校验覆盖同一条批里每一处 `EXEC` / `EXECUTE` / `CALL`，关键字出现在语句的任何位置都算——Oracle / MySQL 里名为 `exec` / `execute` / `call` 的列、PostgreSQL 里名为 `call` / `execute` 的列也会被拒绝，写成带引号的标识符即可（Oracle 用 `"EXEC"`，MySQL 用 `` `exec` ``，PostgreSQL 用 `"call"`）。过程名要直接写，不加方括号或双引号（`EXEC [dbo].[sp_help]` 会被当作动态 SQL 拒绝）；批的首条语句省略 `EXEC`、直接写过程名时按同样的规则检查（只有 `sp_help`、`sp_tables`、`sp_columns`、`sp_pkeys`、`sp_spaceused`、`sp_helptext` 这 6 个可以省略，如 `sp_help 't'`）。`sp_spaceused` 带 `@updateusage = 'TRUE'` 会顺带更正空间统计（跑 `DBCC UPDATEUSAGE`，需要 `db_owner` 权限）。
 
-**写环境追加白名单**（`allowWrite=true` 且 `isProduction=false`）：在只读白名单基础上追加 `INSERT`、`UPDATE`、`DELETE`、`MERGE`、`REPLACE`、`CREATE`、`ALTER`、`DROP INDEX`、`COMMENT ON` 等写动词首关键字。这些动词在只读环境会被首关键字白名单拒绝；在写环境放行，但仍受写池黑名单（结构删除、系统级、动态 SQL 等）与多语句注入扫描约束。生产环境（`isProduction=true`）后端兜底强制只读，即使手改 `config.json` 设置 `allowWrite=true` 也不生效。
+**黑名单**：`DROP`、`DELETE`、`UPDATE`、`INSERT`、`ALTER`、`CREATE`、`TRUNCATE`、`MERGE`、`GRANT`、`REVOKE` 等，外加按类型和环境追加的关键字。只在注释和字符串字面量**之外**的代码上匹配（按各方言的引号与注释规则识别；带引号的标识符算代码，里面的字样照样匹配），命中的关键字一次全部列出。两种情况会把字面量也纳入检查：出现把字符串交给别处执行的构造（`OPENQUERY`、`OPENROWSET`、`OPENDATASOURCE`、写环境里的过程调用（`EXEC …`）、`PREPARE`、PostgreSQL 的 `DO` 与 `CREATE FUNCTION` / `PROCEDURE` 的函数体等）；SQL 里有扫描器拿不准的写法：未闭合的字符串或注释、注释的结束位置不确定等（此时按原文整段检查，被注释隔开的多词关键字照样能拦）。
 
-**校验链**：去注释 → 规范化空白 → 首关键字白名单 → 全文黑名单扫描，可拦截 `SELECT 1; DROP TABLE x` 这类多语句注入。
+**写环境追加白名单**（`allowWrite=true` 且 `isProduction=false`）：在只读白名单基础上追加 `INSERT`、`UPDATE`、`DELETE`、`MERGE`、`REPLACE`、`CREATE`、`ALTER`、`DROP INDEX`、`COMMENT ON` 等写动词首关键字。首关键字是 `EXEC` / `EXECUTE` / `CALL` 的语句在写环境一律拒绝（动态 SQL 入口）。这些动词在只读环境会被首关键字白名单拒绝；在写环境放行，但仍受写池黑名单（结构删除、系统级、动态 SQL 等）与多语句注入扫描约束。生产环境（`isProduction=true`）后端兜底强制只读，即使手改 `config.json` 设置 `allowWrite=true` 也不生效。
+
+**校验链**：扫描并抹掉注释与字面量 → 首关键字白名单 → DBCC 子命令校验 → 只读环境过程调用校验 → 全文黑名单扫描，可拦截 `SELECT 1; DROP TABLE x`、`SELECT 'a--b'; DROP TABLE x` 这类多语句注入；`db_query` 与 `db_explain` 共用
 
 ## 开发指南
 
@@ -535,15 +539,22 @@ McpDbTools.Server.exe --admin-port 61123
 
 ## 已知限制
 
-- 不解析字符串字面量，字符串内的关键字可能被误判（安全工具宁可误拒）
+- 只读诊断过程按过程名的最后一段匹配，不校验所属库与架构
+- 有些写法扫描器拿不准，遇到就按原文整段检查，注释和字符串里的黑名单字样同样会被拦：未闭合的字符串或注释；MySQL / PostgreSQL 的 SQL 字符串或带引号的标识符里带反斜杠；行注释的结束位置不确定（单独的 `\r`、注释里有 U+2028 这类字符）；MySQL 的 `--` 后面跟的是空格 / Tab / 换行 / 回车以外的控制字符或非 ASCII 字符（算不算空白取决于连接字符集）；Oracle 的块注释里又出现 `/*`；PostgreSQL 里数值、或 `$` 开头的串后面又出现 `$`；MySQL 带版本号的可执行注释（`/*!99999 … */` 这类）里的字符串、行注释含 `*/`，或内容里又出现 `/*!`；按原文检查时，被注释隔开的多词关键字照样能拦（注释当空白），整段写在字符串里、中间夹着注释的也会被拦
+- 写环境里出现在语句中间的过程调用（如 `INSERT … EXEC (…)`）不单独校验，括号里的字面量照常过黑名单
+- MySQL 的 `"…"` 写法的字符串仍参与黑名单匹配（服务器可能开着 `ANSI_QUOTES`，那时它是标识符）；字符串用单引号写即可
+- 把字符串交给别处执行的构造靠一张固定的名单识别（`OPENQUERY`、`DBMS_` 包、PostgreSQL 的 `DO` 与 `pg_cron`、MySQL 的 `PREPARE` 等）；名单之外、由自定义函数 / 第三方扩展执行的动态 SQL（如自己包里的 `run_dyn(…)`），参数里的字样不再被黑名单检查；反过来，名单里的名字以列名等形式出现时（如 `sys_exec`），同一句里的字面量会被一并检查
+- MySQL 的带版本号的可执行注释（`/*!50000 … */` 这类）有两种读法，服务器版本较低时整段被丢弃：语句以它开头、它紧贴前后的字符（如 `DR/*!99999 x */OP`）、或内容里还有一段注释（`/* … */`）时直接拒绝；其余写法按丢弃之后的文本再检查一遍，两遍都通过才放行
+- 「只读环境不开放过程调用」只认 `EXEC` / `EXECUTE` / `CALL` 关键字，而且首关键字白名单只管批的第一条语句，所以写在别的构造里的过程调用拦不到：例如 PostgreSQL 写在后续语句里的 `DO $$ … $$` 块（`DO` 本身也不过白名单）、Oracle 的 `WITH` 子句里声明的 PL/SQL 子程序（`WITH PROCEDURE p IS BEGIN my_proc; END; SELECT 1 FROM dual`），里面直接调用过程、函数不会被拦下（里面用字符串写的动态 SQL 照常过黑名单）
 - 不支持存储过程参数化传入，不支持跨环境/多连接 JOIN（同一连接内跨 schema 由数据库决定）
 - Admin UI 仅设计为本机访问；远程访问需另行设计认证、授权、TLS 与审计
 - 实际数据库连接需在目标环境用真实数据库验证（单测只覆盖纯逻辑层）
 - 系统托盘 UI（WinForms）与 Velopack 在线更新仅 Windows 可用；macOS / Linux 仅能以无托盘的 Web 进程方式运行
+- PostgreSQL 元数据探索有三处限制（读代码得出，未在 PostgreSQL 环境实测）：索引段、外键段不锁定 schema，同名表在多个 schema 下会重复；带 `schema.表` 前缀的表名 `db_schema` 直接拒绝、`db_query` 的报错自愈也不附列清单（列清单只按 `search_path` 的第一个 schema 取）；表在 `search_path` 靠后的 schema 里时（不带前缀能查到数据），`db_schema(table=表)` 返回 `TABLE_NOT_FOUND`，相近表里会出现它自己
 
 ## 最近更新
 
-- **v0.11.9（未发布）**：网络断开时建连失败 15 秒内快速返回（原 TCP 层要 42 秒），消息按项目新增的"需要 VPN"开关（Admin UI 可勾选，存量默认需要）提示检查 VPN 或网络并明示停止重试；查询超时默认从 10 分钟收紧到 2 分钟，客户端放弃后不再空耗数据库；修复 Oracle 库同名表存在于多个用户下时 `db_schema` 与错误自愈返回重复列名（限定单一用户，当前登录用户优先）；可写环境放行 `COMMENT ON` 补表/列中文注释
+- **v0.11.9（未发布）**：网络断开时建连失败 15 秒内快速返回（原 TCP 层要 42 秒），消息按项目新增的"需要 VPN"开关（Admin UI 可勾选，存量默认需要）提示检查 VPN 或网络并明示停止重试；查询超时默认从 10 分钟收紧到 2 分钟，客户端放弃后不再空耗数据库；修复 Oracle 库同名表存在于多个用户下时 `db_schema` 与错误自愈返回重复列名（限定单一用户，当前 schema 优先）；可写环境放行 `COMMENT ON` 补表/列中文注释
 - **v0.11.8**：MCP SDK 升级 2.2 并切换无状态模式——服务重启/应用更新后客户端会话不再失效
 - **v0.11.7**：更新检查提速——自定义更新源将 11 个请求降至 2 个，实测约 1.7 秒
 - **v0.11.6**：更新检查提速与失败态修正——定制下载器 + Release notes 并行拉取 + 失败红徽章与上次检查时间展示

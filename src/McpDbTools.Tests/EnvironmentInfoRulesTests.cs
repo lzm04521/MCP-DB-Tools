@@ -225,6 +225,9 @@ public class EnvironmentInfoRulesTests
     [InlineData("QUERY_ERROR", "查询执行错误: syntax error", true, "失败")]
     [InlineData("QUERY_ERROR", "查询执行错误: Couldn't connect to server", false, "失败")] // 可选组的连接失败不叫"连不上"
     [InlineData("SQL_BLOCKED", "blocked", true, "失败")]
+    [InlineData("QUERY_CONNECT_FAILED", null, true, "连不上")]   // 错误码本身就是建连失败的确定信号，不看报错文案
+    [InlineData("QUERY_CONNECT_FAILED", null, false, "失败")]   // 可选组的连接失败不叫"连不上"
+    [InlineData("QUERY_CONNECT_FAILED", "连接数据库失败: permission denied for database x", true, "无权限")] // 权限关键字优先：能连上但没权限，不归"连不上"
     public void ClassifyFailure_MapsErrorCodeAndMessage(string? code, string? error, bool required, string expected)
     {
         Assert.Equal(expected, EnvironmentInfoRules.ClassifyFailure(code, error, required));

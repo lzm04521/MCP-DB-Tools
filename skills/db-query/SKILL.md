@@ -28,7 +28,7 @@ description: >
 
 - `mcp__db-tools__db_list()`：列出所有 project。
 - `mcp__db-tools__db_list(project=...)`：列出该 project 下的 environment 与 DBMS type。
-- `mcp__db-tools__db_schema(project, environment?, table?, column?, sample?)`：元数据探索——不传 `table` 返回表清单；传 `table` 返回该表列/索引/外键三段（`sample>0` 附采样行）；`table` 含 `%` 模糊搜表名（`_` 按字面）；`column` 按列名（可含 `%`）反查含该列的表（与 table/sample 互斥）。**优先用它替代手写 information_schema/all_tab_columns 方言 SQL**。Oracle 对象名大写存储。
+- `mcp__db-tools__db_schema(project, environment?, table?, column?, sample?)`：元数据探索——不传 `table` 返回表清单；传 `table` 返回该表列/索引/外键三段（`sample>0` 附采样行；Oracle / MySQL / SQL Server 可带 `用户.表` 前缀，PostgreSQL 暂不支持；Oracle 的 `V$SESSION` 等同义词名可直接查；表不存在返回 `TABLE_NOT_FOUND` 并附相近表）；`table` 含 `%` 模糊搜表名（`_` 按字面）；`column` 按列名（可含 `%`）反查含该列的表（与 table/sample 互斥）。**优先用它替代手写 information_schema/all_tab_columns 方言 SQL**。Oracle 对象名大写存储。
 - `mcp__db-tools__db_explain(project, sql, environment?)`：执行计划（慢查询分析）——仅只读语句（写语句返回 SQL_BLOCKED）；返回计划行集（text：状态行 + 列名 + TSV，与 db_query 同构）。
 - `mcp__db-tools__db_query(project, sql, environment?, limit?, format?, offset?, dryRun?)`：执行 SQL（读或写环境）。`project` 必填；`environment` 不传走 `defaultEnvironment`（通常 Test）；`limit` 与环境 `maxRows` 取较小值；`format` 三档 text（缺省纯文本）/tsv/json（见「返回格式」）；`offset` 分页跳行（见下文）；`dryRun` 写影响预估（见下文）。
 
@@ -39,6 +39,7 @@ description: >
 - **实时核验**：每次查询前先 `db_list` 列项目、`db_list(project=...)` 列环境与 DBMS type。不缓存、不假设、不写死环境名。
 - **可写库谨慎**：环境返回标识区分可写/只读；可写库谨慎操作。
 - **SQL Server 查表加 NOLOCK**：DBMS type 为 sqlserver 的环境，读 SQL 每张表/视图都带 `WITH (NOLOCK)`，避免与业务事务互相等锁；写语句目标表不加。写法与注意点见下文「SQL Server 查表加 NOLOCK」。
+- **只读环境的过程调用有白名单**：只有 SQL Server 开放 15 个内置只读诊断过程（`xp_readerrorlog` / `sp_readerrorlog` 读错误日志、`xp_enum_errorlogs` / `sp_enum_errorlogs` 列日志文件、`sp_who` / `sp_who2` 看会话、`sp_help` / `sp_helpdb` / `sp_helpfile` / `sp_helptext` / `sp_tables` / `sp_columns` / `sp_pkeys` 看元数据、`sp_spaceused` 看空间、`sp_databases` 列数据库），同一条批里每一处 `EXEC` 都校验；注册表、文件系统类扩展过程（`xp_regread`、`xp_dirtree` 等）、动态 SQL、`EXECUTE AS`、过程组写法（`sp_help;2`）一律 `SQL_BLOCKED`，Oracle / MySQL / PostgreSQL 的只读环境不开放过程调用（语句里任何位置的 `EXEC` / `EXECUTE` / `CALL` 都算，Oracle / MySQL 里名为 `exec` / `execute` / `call` 的列、PostgreSQL 里名为 `call` / `execute` 的列也会被拒，写成带引号的标识符即可：Oracle 用 `"EXEC"`，MySQL 用 `` `exec` ``，PostgreSQL 用 `"call"`）；过程名直接写，不加方括号或双引号。同名的列被拒时，给列名加引号是正确写法，不算绕过；除此之外，收到 `SQL_BLOCKED` 后改用查询语句，不要换写法绕过；参数里的字样（如在错误日志里搜 `'backup'`）不再被黑名单误拦。`sp_spaceused` 不要带 `@updateusage = 'TRUE'`（要 `db_owner` 权限，会改写空间统计）。
 - **写前验 schema**：写业务 SQL 前强制 schema 验证——优先 `db_schema(project, table=...)` 查列（方言无关），避免列名错误。
 - **写前预估影响**：写环境执行 UPDATE/DELETE 前先 `db_query(..., dryRun=true)` 预估影响行数，超过预期先缩小 WHERE 范围。
 - **写前定范围**：写审批人/单据快照类 SQL 前，先确认范围是"仅更新已有单据快照"还是"含设置表"，避免越界改设置表。
@@ -107,6 +108,7 @@ PostgreSQL 标识符未加引号会折叠为小写；不区分大小写的模糊
 - NOLOCK 是读未提交，可能脏读、漏读或重复读：定位、排查、采样适用；结论敏感的精确计数（如四件套执行后对账）不能只凭 NOLOCK 结果，去掉 NOLOCK 复核后再报完成。
 - `db_schema` 的内部 SQL 与 dryRun 生成的 COUNT 由工具产生，不归本条管。
 - 某环境返回 `SQL_BLOCKED` 且被阻止的关键字是 NOLOCK/WITH，说明该环境单独禁用了它：停手并转告用户，不反复重试。
+- `db_query` 的 `sql` 参数说明里也带这条提醒；工具不拦截，是否加由调用方保证。
 
 ## 返回格式
 
@@ -115,8 +117,8 @@ PostgreSQL 标识符未加引号会折叠为小写；不区分大小写的模糊
 - **读成功（db_query / db_explain）**：首行状态行 `OK {行数} rows @项目/环境 (类型[, offset=N]) {耗时} [truncated, nextOffset=M]`（耗时如 `823ms`/`12.3s`），第 2 行列名，其后数据行 TSV——制表符分列、换行分行、`\N` 表示 NULL、空字段为空字符串；值内 tab/换行/反斜杠转义为 `\t`/`\n`/`\r`/`\\`；二进制列显示 `<binary NB>`（json 档保留 base64）。读语句 ≥5s 时输出末尾附 `提示: 慢查询 …，建议用 db_explain 分析执行计划`。
 - **写成功**：`OK {N} affected @项目/环境 (类型) {耗时}` 单行。
 - **dryRun 预估**：`OK ~{N} affected (estimated) @项目/环境 (类型) {耗时}` 单行。
-- **失败**：`FAIL {错误码} @项目/环境: {错误消息}`（消息可能多行跟随）。db_query 猜列名/表名报错时，消息自动附相关表真实列清单（`表 X 列: ...`，已去重）或相近表（`相近表: ...`），直接据此改写 SQL，无需再查 schema。**连接类失败**（`QUERY_CONNECT_TIMEOUT`，15 秒内快速返回）消息按项目配置提示"疑似 VPN 未连接"或"疑似网络不通"，并明示**请停止重试**——收到即停手并告知用户检查网络/VPN，不要连续盲试（每次重试都白等）。**读查询超时**（`QUERY_TIMEOUT`，服务端硬上限默认 300 秒）——收到即停手：缩小时间范围/加等值过滤/分页，或先用 `db_explain` 看执行计划，不要原样重试。
-- **db_schema**：首行 `OK tables @项目/环境 (类型)`（表模式为 `table=名`，模糊搜为 `tables~模式`，列名反查为 `column=名`），其后每段以 `# 段名 (行数)` 起始 + 列名行 + TSV 数据。
+- **失败**：`FAIL {错误码} @项目/环境: {错误消息}`（消息可能多行跟随）。db_query 猜列名/表名报错时，消息自动附相关表真实列清单（`表 X 列: ...`，已去重，按与猜错列名的相近程度排序；被截断时结尾为 `…（共 N 列，完整清单用 db_schema(table=X)）`，`X` 用 SQL 里的写法，带前缀就带前缀）或相近表（`相近表: ...`），直接据此改写 SQL，无需再查 schema；SQL Server 按驱动错误号分类，不受报错语言影响，Oracle / MySQL 带 `用户.表` 前缀的表、Oracle 的同义词名（如 `V$SESSION`）也能附列清单（PostgreSQL 带前缀的表不附）。拒绝消息可能一次列出多个被阻止的关键字（如 `SQL 包含被阻止的关键字: GRANT、KILL`），按出现顺序（代码里的命中排在字面量里的命中前面）；字符串字面量和注释里的内容不计入（MySQL 的双引号字符串除外）。若消息末尾带「已按原文整段检查」的括号说明，说明 SQL 里有扫描器拿不准的写法（未闭合的字符串或注释、字符串里带反斜杠、注释的结束位置不确定等）——注释和字符串里的黑名单字样也被拦了，去掉注释或改写该字符串即可。**连接类失败**消息末尾按项目"需要 VPN"标记附提示，并明示**请停止重试**：`QUERY_CONNECT_TIMEOUT`（建连超时，默认 15 秒）为"连接超时（N 秒）——疑似 VPN 未连接…"或"…疑似网络不通…"；`QUERY_CONNECT_FAILED`（驱动直接报连不上，不是超时）为"连接数据库失败: {驱动报错}——该环境需要 VPN：未连接请先连接 VPN 后重试一次；…"或"…疑似网络不通、数据库服务未启动或连接配置有误…"。收到即停手并告知用户检查网络/VPN，不要连续盲试（超时每次都白等；驱动报错在原因消除前会原样复现，SQL Server 首次可能等满建连超时）；用户确认 VPN 已连上或网络恢复后最多再试一次。**读查询超时**（`QUERY_TIMEOUT`，服务端硬上限默认 300 秒）——收到即停手：缩小时间范围/加等值过滤/分页，或先用 `db_explain` 看执行计划，不要原样重试。
+- **db_schema**：首行 `OK tables @项目/环境 (类型) {耗时}`（表模式为 `table=名`，模糊搜为 `tables~模式`，列名反查为 `column=名`；首行的 `{耗时}` 是整个调用的总耗时，含排队与采样），其后每段以 `# 段名 (行数) {耗时}` 起始（耗时是该段查询自己的用时，不含建连——`sample` 段例外，含自己的建连；该段被截断时段头行尾附 `[truncated]`） + 列名行 + TSV 数据；所有段之后可能附一行或多行 `提示:`（按出现顺序：同名表多用户、同义词、采样失败 / 未采样）。
 - **db_list**：项目索引每项目一行 `name (default env)`；环境详情每环境两行——环境行（`name→type→databaseName→prod=y|n→write=y|n→maxRows=N`，tab 分列），其后一行两个空格缩进、以 `info` 开头（tab 分隔），为后台采集的库实际情况（字段与含义见下文「db_list 的 info 行」）；`采集中` 表示后台正在采集、稍后重新调用可取；`采集失败:原因` 表示该项不可用。
 
 结构化回退：db_query 传 `format="tsv"`（JSON 壳 + rowset）或 `format="json"`（JSON 壳 + rows 二维数组，需精确结构时用）；db_list 传 `format="json"`。db_schema/db_explain 不开放 format 参数。

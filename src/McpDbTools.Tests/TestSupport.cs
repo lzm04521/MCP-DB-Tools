@@ -258,8 +258,14 @@ internal sealed class ProbeStub : IDatabaseProvider
     public Task<IReadOnlyList<SchemaSection>> GetSchemaAsync(string project, ResolvedDatabase db, string? table, CancellationToken ct)
         => throw new NotSupportedException("环境信息采集不查元数据");
 
+    public Task<IReadOnlyList<SchemaSection>> GetSchemaAsync(string project, ResolvedDatabase db, string? table, string? owner, CancellationToken ct)
+        => GetSchemaAsync(project, db, table, ct);
+
     public Task<QueryResult> ExecuteSchemaQueryAsync(string project, ResolvedDatabase db, string sql, string paramValue, CancellationToken ct)
         => throw new NotSupportedException("环境信息采集不查元数据");
+
+    public Task<QueryResult> ExecuteSchemaQueryAsync(string project, ResolvedDatabase db, string sql, string paramValue, string? owner, CancellationToken ct)
+        => ExecuteSchemaQueryAsync(project, db, sql, paramValue, ct);
 
     public Task<QueryResult> ExplainAsync(string project, ResolvedDatabase db, string sql, CancellationToken ct)
         => throw new NotSupportedException("环境信息采集不看执行计划");

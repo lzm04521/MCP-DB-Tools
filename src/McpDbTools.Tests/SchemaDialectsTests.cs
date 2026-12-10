@@ -131,6 +131,115 @@ public class SchemaDialectsTests
         Assert.DoesNotContain("ROWNUM", sql);
     }
 
+    // ───────── 带用户的模板（使用审计 T5 / T3）：用户占位符在表占位符之前、各出现一次 ─────────
+
+    [Theory]
+    [InlineData(DatabaseType.Oracle)]
+    [InlineData(DatabaseType.MySql)]
+    public void TableDetailByOwner_ThreeSections_LockOwnerWithParameter(DatabaseType type)
+    {
+        var templates = SchemaDialects.TableDetailByOwner(type);
+        Assert.Equal(new[] { "columns", "indexes", "foreignKeys" }, templates.Select(t => t.Name));
+        Assert.All(templates, t => Assert.True(t.HasTableParam));
+        Assert.All(templates, t => Assert.True(t.HasOwnerParam));
+        Assert.All(templates, t => AssertOwnerBeforeTable(t.Sql));
+        Assert.Equal(SchemaDialects.ColumnsByOwnerSql(type), templates[0].Sql);
+    }
+
+    [Fact]
+    public void TableDetailByOwner_Oracle_UserPredicates()
+    {
+        var templates = SchemaDialects.TableDetailByOwner(DatabaseType.Oracle);
+        Assert.Contains("c.owner = UPPER(@owner)", templates[0].Sql);
+        Assert.Contains("i.table_owner = UPPER(@owner)", templates[1].Sql);
+        Assert.Contains("ac.owner = UPPER(@owner)", templates[2].Sql);
+        // 用户已定，列段不再内嵌「选用户」子查询
+        Assert.DoesNotContain("SYS_CONTEXT", templates[0].Sql);
+    }
+
+    [Fact]
+    public void TableDetailByOwner_MySql_SchemaEqualityInsteadOfDatabase()
+    {
+        var templates = SchemaDialects.TableDetailByOwner(DatabaseType.MySql);
+        Assert.All(templates, t => Assert.Contains("TABLE_SCHEMA = @owner", t.Sql));
+        Assert.All(templates, t => Assert.DoesNotContain("DATABASE()", t.Sql));
+    }
+
+    [Theory]
+    [InlineData(DatabaseType.SqlServer)]   // SQL Server 的带前缀表名由现有模板原生支持，调用方永远传 owner = null
+    [InlineData(DatabaseType.PostgreSql)]
+    public void TableDetailByOwner_UnsupportedDialect_Throws(DatabaseType type)
+        => Assert.Throws<NotSupportedException>(() => SchemaDialects.TableDetailByOwner(type));
+
+    [Theory]
+    [InlineData(DatabaseType.SqlServer)]
+    [InlineData(DatabaseType.PostgreSql)]
+    public void ColumnsByOwnerSql_UnsupportedDialect_Throws(DatabaseType type)
+        => Assert.Throws<NotSupportedException>(() => SchemaDialects.ColumnsByOwnerSql(type));
+
+    [Fact]
+    public void TableDetail_ExistingTemplates_HaveNoOwnerParameter()
+    {
+        // Oracle 已切换到带用户的版本（见 TableDetail_Oracle_IsOwnerScoped_AsThoughResolved）；其余三方言的三段模板不带用户参数
+        foreach (DatabaseType type in AllTypes.Where(type => type != DatabaseType.Oracle))
+        {
+            Assert.All(SchemaDialects.TableDetail(type), t => Assert.False(t.HasOwnerParam));
+            Assert.All(SchemaDialects.TableDetail(type), t => Assert.DoesNotContain("@owner", t.Sql));
+        }
+    }
+
+    [Fact]
+    public void TableDetail_Oracle_IsOwnerScoped_AsThoughResolved()
+    {
+        var templates = SchemaDialects.TableDetail(DatabaseType.Oracle);
+        Assert.All(templates, t => Assert.True(t.HasOwnerParam));
+        Assert.Equal(
+            SchemaDialects.TableDetailByOwner(DatabaseType.Oracle).Select(t => t.Sql),
+            templates.Select(t => t.Sql));
+    }
+
+    // ───────── Oracle 归属查询与同义词查询（使用审计 T5 / T3） ─────────
+
+    [Fact]
+    public void OracleTableOwnersSql_GroupsByOwner_MarksCurrentSchema()
+    {
+        string sql = SchemaDialects.OracleTableOwnersSql;
+        Assert.Contains("all_tab_columns", sql);
+        Assert.Contains("c.table_name = UPPER(@table)", sql);
+        Assert.Contains("SYS_CONTEXT('USERENV','CURRENT_SCHEMA')", sql);
+        Assert.Contains("GROUP BY c.owner", sql);
+        Assert.DoesNotContain("@owner", sql);
+    }
+
+    [Fact]
+    public void OracleSynonymSql_LooksUpUserAndPublicSynonyms_ExcludesDbLink()
+    {
+        string sql = SchemaDialects.OracleSynonymSql;
+        Assert.Contains("all_synonyms", sql);
+        Assert.Contains("s.synonym_name = UPPER(@table)", sql);
+        Assert.Contains("s.owner IN (USER, 'PUBLIC')", sql);
+        Assert.Contains("s.db_link IS NULL", sql);
+    }
+
+    private static void AssertOwnerBeforeTable(string sql)
+    {
+        Assert.Equal(1, CountOccurrences(sql, SchemaDialects.OwnerParamName));
+        Assert.Equal(1, CountOccurrences(sql, SchemaDialects.TableParamName));
+        Assert.True(
+            sql.IndexOf(SchemaDialects.OwnerParamName, StringComparison.Ordinal) < sql.IndexOf(SchemaDialects.TableParamName, StringComparison.Ordinal),
+            sql);
+    }
+
+    private static int CountOccurrences(string text, string token)
+    {
+        int count = 0;
+        for (int i = text.IndexOf(token, StringComparison.Ordinal); i >= 0; i = text.IndexOf(token, i + token.Length, StringComparison.Ordinal))
+        {
+            count++;
+        }
+        return count;
+    }
+
     private static string TablesSourceFor(DatabaseType type) => type switch
     {
         DatabaseType.SqlServer => "sys.tables",
