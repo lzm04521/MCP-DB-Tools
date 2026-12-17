@@ -67,6 +67,47 @@ public sealed class AdminConfigService
         return new TestConnectionResult { Success = success, ElapsedMs = elapsedMs, Error = error };
     }
 
+    /// <summary>
+    /// 重置某个已保存环境的连接池：关闭空闲连接，正在使用的连接归还时丢弃（执行中的查询不受影响）。
+    /// 按已保存的项目名、环境名定位，清的是与查询完全相同的已解析连接串——页面上未保存的修改不生效。
+    /// 不连库。驱动不报告「实际清掉了多少连接」（ODP.NET 对从未建立的池也不报错），所以成功不代表一定有连接被关闭。
+    /// </summary>
+    public ResetPoolResult ResetPool(string? project, string? environment)
+    {
+        if (string.IsNullOrWhiteSpace(project))
+        {
+            return new ResetPoolResult { Success = false, Error = "项目不能为空" };
+        }
+        if (string.IsNullOrWhiteSpace(environment))
+        {
+            return new ResetPoolResult { Success = false, Error = "环境不能为空" };
+        }
+
+        ResolvedConfig resolved = _configStore.GetResolved();
+        if (!resolved.Projects.TryGetValue(project, out ResolvedProject? proj))
+        {
+            return new ResetPoolResult { Success = false, Error = $"项目不存在: {project}" };
+        }
+        if (!proj.Environments.TryGetValue(environment, out ResolvedDatabase? db))
+        {
+            string available = string.Join(", ", proj.Environments.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase));
+            return new ResetPoolResult { Success = false, Error = $"环境不存在: {environment}。项目 {project} 可用环境: {available}" };
+        }
+
+        try
+        {
+            ConnectionPoolReset.ClearPool(db.Type, db.ConnectionString);
+        }
+        catch (Exception ex)
+        {
+            // 四种驱动都在构造连接对象时解析连接串，畸形串抛参数异常（畸形串真实可达：配置解析失败时保留原串）。
+            // 如实报失败，不让它逃出服务层变成 500
+            return new ResetPoolResult { Success = false, Error = $"重置连接池失败：{ex.Message}" };
+        }
+
+        return new ResetPoolResult { Success = true };
+    }
+
     public async Task<AdminSaveResult> SaveConfigAsync(AdminConfigRequest request, CancellationToken cancellationToken)
     {
         DatabasesConfig current = _configStore.Current;

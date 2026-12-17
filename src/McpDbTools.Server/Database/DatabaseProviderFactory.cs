@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using McpDbTools.Server.Configuration;
+using Microsoft.Extensions.Logging;
 
 [assembly: InternalsVisibleTo("McpDbTools.Tests")]
 
@@ -13,13 +14,14 @@ public sealed class DatabaseProviderFactory
 {
     private readonly IReadOnlyDictionary<DatabaseType, IDatabaseProvider> _providers;
 
-    public DatabaseProviderFactory()
+    /// <summary><paramref name="loggerFactory"/> 是 provider 的日志出口（目前只有 Oracle 的会话异常自愈事件会用到）；省略时不记日志。</summary>
+    public DatabaseProviderFactory(ILoggerFactory? loggerFactory = null)
     {
         _providers = new Dictionary<DatabaseType, IDatabaseProvider>
         {
             [DatabaseType.SqlServer] = new SqlServerProvider(),
             [DatabaseType.MySql] = new MySqlProvider(),
-            [DatabaseType.Oracle] = new OracleProvider(),
+            [DatabaseType.Oracle] = new OracleProvider(loggerFactory?.CreateLogger<OracleProvider>()),
             [DatabaseType.PostgreSql] = new PostgreSqlProvider()
         };
     }

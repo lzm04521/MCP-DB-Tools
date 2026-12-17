@@ -2,6 +2,8 @@ using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
 using McpDbTools.Server.Configuration;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace McpDbTools.Server.Database;
 
@@ -98,6 +100,19 @@ internal static class SchemaExecutor
 /// </summary>
 public abstract class DatabaseProviderBase : IDatabaseProvider
 {
+    /// <summary>自愈事件的日志出口（会话异常、丢弃连接、重试结果）。没有日志器的场合（测试桩）用 NullLogger。</summary>
+    protected readonly ILogger _logger;
+
+    protected DatabaseProviderBase()
+        : this(logger: null)
+    {
+    }
+
+    protected DatabaseProviderBase(ILogger? logger)
+    {
+        _logger = logger ?? NullLogger.Instance;
+    }
+
     public abstract DatabaseType DatabaseType { get; }
 
     /// <summary>由子类创建对应驱动类型的连接对象。</summary>
@@ -108,6 +123,100 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
     /// 供 QueryErrorAssist 按错误号分类；仅内部消费，不进入返回格式或审计。
     /// </summary>
     internal virtual IReadOnlyList<VendorError> GetVendorErrors(DbException ex) => Array.Empty<VendorError>();
+
+    /// <summary>
+    /// 驱动把"语句被取消"报告为 DbException 时返回 true。多数驱动取消时抛 OperationCanceledException，用不到它；
+    /// ODP.NET 报告的是 OracleException ORA-01013（见 OracleProvider），归类时必须能把它认出来。
+    /// </summary>
+    internal virtual bool IsCancelError(DbException ex) => false;
+
+    /// <summary>
+    /// 丢弃 <paramref name="conn"/> 所在的连接池，使该连接归还时不被复用。在连接仍被持有时调用（清池先于归还）。
+    /// 默认无操作；需要会话自愈的驱动覆写（见 OracleProvider）。
+    /// </summary>
+    protected internal virtual void DiscardConnection(DbConnection conn) { }
+
+    /// <summary>
+    /// 执行阶段 DbException 的取消归类（规则见 ProviderFailureRules.Classify）。只判定，不丢弃连接、不记日志：
+    /// 会话异常的处置在 catch 块里就地做。<paramref name="timeoutCts"/> 是本条语句的超时定时器，尚未创建时传 null。
+    /// 与 IsCancelError 同为 internal：返回类型是 internal 枚举，不能出现在 protected 签名上。
+    /// </summary>
+    internal CancelFailureKind ClassifyExecutionFailure(DbException ex, CancellationTokenSource? timeoutCts, CancellationToken ct)
+        => ProviderFailureRules.Classify(timeoutCts?.IsCancellationRequested == true, ct.IsCancellationRequested, IsCancelError(ex));
+
+    /// <summary>
+    /// 自愈路径上丢弃连接（见 <see cref="DiscardConnection"/>）：失败只记 Warning，不覆盖正在处理的原始错误，也不打断重试。
+    /// 清池面对畸形连接串可能抛参数异常，而畸形串是真实可达的（配置解析失败时保留原串）。
+    /// </summary>
+    protected void TryDiscardConnection(DbConnection conn, string project, ResolvedDatabase db)
+    {
+        try
+        {
+            DiscardConnection(conn);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "丢弃连接失败，{Project}/{Environment} 的连接池未被重置：{Message}", project, db.Environment, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 释放连接并吞掉释放时的异常（只记 Warning）：归还连接时的报错不能顶替已经拿到的结果，也不能顶替正在传播的异常——
+    /// 坏会话最容易在归还（登出）时报错，而会话异常的处置恰恰要等异常传到外层之后才做（重试）。
+    /// 不挑异常类型（不只是 DbException）：目的就是不让释放阶段的任何报错改写本次结果。
+    /// 连接对象还没创建（建连阶段就抛了）时什么都不做。protected：覆写了执行路径的驱动（OracleProvider.ExplainAsync）也要用。
+    /// </summary>
+    protected async Task DisposeQuietlyAsync(DbConnection? conn, string project, ResolvedDatabase db)
+    {
+        if (conn is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await conn.DisposeAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "释放连接时数据库报错（不影响本次结果）：{Project}/{Environment}：{Message}", project, db.Environment, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 读路径的会话异常自愈：一次尝试抛 <see cref="SessionFaultException"/>（连接池已丢弃）后用新连接再试一次，仍失败按 <paramref name="failure"/> 返回。
+    /// 只对识别得出会话异常的驱动生效（见 <see cref="IsCancelError"/>，目前仅 Oracle）；其余驱动抛不出该异常，等于直接执行一次
+    /// （基类的 ExplainAsync 委托给 ExecuteQueryAsync，所以 MySQL/PG 的 db_explain 结构上在这里面，同理不受影响）。
+    /// 不启停计时器：查询与段循环的计时器由调用方在入口启动，返回的耗时覆盖两次尝试；单条元数据查询每次尝试自己计时。
+    /// 首次失败后调用方已取消时直接抛 OperationCanceledException，第二次尝试不再发语句。
+    /// </summary>
+    private async Task<T> RunWithSessionRecoveryAsync<T>(
+        string project, ResolvedDatabase db, Stopwatch sw, CancellationToken ct,
+        Func<Task<T>> attempt, Func<SessionFaultException, long, T> failure)
+    {
+        try
+        {
+            return await attempt();
+        }
+        catch (SessionFaultException ex)
+        {
+            // 自愈事件只进文件日志，不写审计（审计里体现为一次成功，或重试后仍失败的那条失败记录）
+            _logger.LogWarning("数据库会话异常，已丢弃 {Project}/{Environment} 的连接池并用新连接重试一次：{DriverError}", project, db.Environment, ex.Message);
+        }
+
+        ct.ThrowIfCancellationRequested();
+
+        try
+        {
+            return await attempt();
+        }
+        catch (SessionFaultException ex)
+        {
+            sw.Stop();
+            _logger.LogWarning("数据库会话异常，{Project}/{Environment} 重试一次后仍失败：{DriverError}", project, db.Environment, ex.Message);
+            return failure(ex, sw.ElapsedMilliseconds);
+        }
+    }
 
     public async Task<(bool Success, long ElapsedMs, string? Error)> TestConnectionAsync(
         string connectionString, int timeoutSeconds, CancellationToken ct)
@@ -166,11 +275,21 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
 
     public async Task<QueryResult> ExecuteQueryAsync(string project, ResolvedDatabase db, string sql, int maxRows, CancellationToken ct)
     {
+        // 计时器在公共方法入口启动：会话异常重试时，返回的耗时覆盖两次尝试
         var sw = Stopwatch.StartNew();
+        return await RunWithSessionRecoveryAsync(project, db, sw, ct,
+            () => ExecuteQueryAttemptAsync(project, db, sql, maxRows, sw, ct),
+            (fault, elapsed) => QueryResult.Fail(project, DatabaseType.ToString(), ProviderFailureRules.ReadSessionFaultMessage(fault.Message), ProviderFailureRules.SessionFaultCode, elapsed, db.Environment));
+    }
+
+    /// <summary>读查询的一次尝试。抛 SessionFaultException 表示连接会话异常（连接池已丢弃），由调用方决定是否重试。</summary>
+    private async Task<QueryResult> ExecuteQueryAttemptAsync(string project, ResolvedDatabase db, string sql, int maxRows, Stopwatch sw, CancellationToken ct)
+    {
         bool connected = false; // 建连阶段标志——建连阶段的驱动异常归 QUERY_CONNECT_FAILED
+        DbConnection? conn = null; // 在 finally 里释放：归还时的驱动异常不能顶替结果或正在传播的异常（见 DisposeQuietlyAsync）
         try
         {
-            await using DbConnection conn = CreateConnection(db.ConnectionString);
+            conn = CreateConnection(db.ConnectionString);
 
             // 建连阶段超时兜底：与 TestConnectionAsync 一致，用 CTS 控制建连超时。
             // 连接池耗尽时 OpenAsync 会卡住，此处避免其卡满驱动默认超时。
@@ -188,21 +307,48 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
             }
 
             connected = true;
-            await using DbCommand cmd = conn.CreateCommand();
-            cmd.CommandText = sql;
-            cmd.CommandTimeout = db.ReadCommandTimeout;
 
             // 执行阶段服务端硬取消：读上限 = min(环境 commandTimeout, 全局 maxQueryTimeoutSeconds)。
             // ODP.NET 3.21 的 CommandTimeout 无效（23c 起才支持），网络挂起只能靠 CTS 中止。
             using var queryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             queryCts.CancelAfter(TimeSpan.FromSeconds(db.ReadCommandTimeout));
 
-            await using DbDataReader reader = await cmd.ExecuteReaderAsync(queryCts.Token);
+            // 执行阶段单独包一层：catch 里要用到 conn 与 queryCts。两者的声明必须留在原处——
+            // 连接对象的创建要留在 try 内（归建连失败），超时计时要从建连之后起算。
+            try
+            {
+                await using DbCommand cmd = conn.CreateCommand();
+                cmd.CommandText = sql;
+                cmd.CommandTimeout = db.ReadCommandTimeout;
 
-            var (columns, rows, truncated) = await ReadAsync(reader, maxRows, queryCts.Token);
-            sw.Stop();
+                await using DbDataReader reader = await cmd.ExecuteReaderAsync(queryCts.Token);
 
-            return QueryResult.Ok(project, DatabaseType.ToString(), columns, rows, maxRows, truncated, sw.ElapsedMilliseconds, db.Environment);
+                var (columns, rows, truncated) = await ReadAsync(reader, maxRows, queryCts.Token);
+                sw.Stop();
+
+                return QueryResult.Ok(project, DatabaseType.ToString(), columns, rows, maxRows, truncated, sw.ElapsedMilliseconds, db.Environment);
+            }
+            catch (DbException ex)
+            {
+                // 驱动可能把取消报成 DbException（如 ODP.NET 的 ORA-01013）：先按令牌状态归类，其余才是普通执行错误
+                switch (ClassifyExecutionFailure(ex, queryCts, ct))
+                {
+                    case CancelFailureKind.ServerTimeout:
+                        // 超时定时器已触发、驱动随后才报错：与下面「超时 CTS 触发」分支同一结果
+                        sw.Stop();
+                        return QueryResult.Fail(project, DatabaseType.ToString(), QueryTimeoutMessage(db.ReadCommandTimeout), "QUERY_TIMEOUT", sw.ElapsedMilliseconds, db.Environment);
+                    case CancelFailureKind.ClientCanceled:
+                        // 外部已取消：转成 OperationCanceledException，与驱动直接抛它时走同一条路（向上传播）
+                        throw new OperationCanceledException("查询被取消", ex, ct);
+                    case CancelFailureKind.SessionFault:
+                        // 工具没有请求取消，驱动却报告语句被取消：会话异常。趁连接仍被持有，清掉整个环境的连接池
+                        //（这条连接归还时丢弃，之后拿到的都是新会话）；本方法只负责丢弃，重试由调用方决定
+                        TryDiscardConnection(conn, project, db);
+                        throw new SessionFaultException(ex);
+                }
+
+                return QueryResult.Fail(project, DatabaseType.ToString(), $"查询执行错误: {ex.Message}", "QUERY_ERROR", sw.ElapsedMilliseconds, db.Environment, GetVendorErrors(ex));
+            }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -224,9 +370,10 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
             sw.Stop();
             return QueryResult.Fail(project, DatabaseType.ToString(), ConnectFailedMessage(ex.Message, db.RequiresVpn), "QUERY_CONNECT_FAILED", sw.ElapsedMilliseconds, db.Environment);
         }
-        catch (DbException ex)
+        finally
         {
-            return QueryResult.Fail(project, DatabaseType.ToString(), $"查询执行错误: {ex.Message}", "QUERY_ERROR", sw.ElapsedMilliseconds, db.Environment, GetVendorErrors(ex));
+            // 归还连接时的驱动异常不能顶替结果或正在传播的异常：静默释放，只记日志
+            await DisposeQuietlyAsync(conn, project, db);
         }
     }
 
@@ -238,9 +385,10 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
     {
         var sw = Stopwatch.StartNew();
         bool connected = false; // 建连阶段标志——建连阶段的驱动异常归 QUERY_CONNECT_FAILED
+        DbConnection? conn = null; // 在 finally 里释放：归还时的驱动异常不能顶替结果或正在传播的异常（见 DisposeQuietlyAsync）
         try
         {
-            await using DbConnection conn = CreateConnection(db.ConnectionString);
+            conn = CreateConnection(db.ConnectionString);
 
             // 建连阶段超时兜底：与 ExecuteQueryAsync 一致，用 CTS 控制建连超时。
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -257,17 +405,45 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
             }
 
             connected = true;
-            await using DbCommand cmd = conn.CreateCommand();
-            cmd.CommandText = sql;
-            cmd.CommandTimeout = db.CommandTimeout;
 
             // 写路径硬取消用环境 commandTimeout（批量写/DDL 可能合理地长，不受全局读上限约束）
             using var queryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             queryCts.CancelAfter(TimeSpan.FromSeconds(db.CommandTimeout));
 
-            int affected = await cmd.ExecuteNonQueryAsync(queryCts.Token);
-            sw.Stop();
-            return QueryResult.OkWrite(project, DatabaseType.ToString(), affected, sw.ElapsedMilliseconds, db.Environment);
+            // 执行阶段单独包一层：catch 里要用到 conn 与 queryCts。两者的声明必须留在原处——
+            // 连接对象的创建要留在 try 内（归建连失败），超时计时要从建连之后起算。
+            try
+            {
+                await using DbCommand cmd = conn.CreateCommand();
+                cmd.CommandText = sql;
+                cmd.CommandTimeout = db.CommandTimeout;
+
+                int affected = await cmd.ExecuteNonQueryAsync(queryCts.Token);
+                sw.Stop();
+                return QueryResult.OkWrite(project, DatabaseType.ToString(), affected, sw.ElapsedMilliseconds, db.Environment);
+            }
+            catch (DbException ex)
+            {
+                // 驱动可能把取消报成 DbException（如 ODP.NET 的 ORA-01013）：先按令牌状态归类，其余才是普通执行错误
+                switch (ClassifyExecutionFailure(ex, queryCts, ct))
+                {
+                    case CancelFailureKind.ServerTimeout:
+                        // 超时定时器已触发、驱动随后才报错：与下面「超时 CTS 触发」分支同一结果
+                        sw.Stop();
+                        return QueryResult.Fail(project, DatabaseType.ToString(), WriteTimeoutMessage(db.CommandTimeout), "QUERY_TIMEOUT", sw.ElapsedMilliseconds, db.Environment);
+                    case CancelFailureKind.ClientCanceled:
+                        // 外部已取消：转成 OperationCanceledException，与驱动直接抛它时走同一条路（向上传播）
+                        throw new OperationCanceledException("查询被取消", ex, ct);
+                    case CancelFailureKind.SessionFault:
+                        // 写语句可能已经生效：只丢弃连接池，不自动重试，把会话异常报给调用方（由用户决定是否重发）
+                        TryDiscardConnection(conn, project, db);
+                        sw.Stop();
+                        _logger.LogWarning("数据库会话异常，已丢弃 {Project}/{Environment} 的连接池（写操作不自动重试）：{DriverError}", project, db.Environment, ex.Message);
+                        return QueryResult.Fail(project, DatabaseType.ToString(), ProviderFailureRules.WriteSessionFaultMessage(ex.Message), ProviderFailureRules.SessionFaultCode, sw.ElapsedMilliseconds, db.Environment);
+                }
+
+                return QueryResult.Fail(project, DatabaseType.ToString(), $"写操作执行错误: {ex.Message}", "QUERY_ERROR", sw.ElapsedMilliseconds, db.Environment);
+            }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -289,9 +465,10 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
             sw.Stop();
             return QueryResult.Fail(project, DatabaseType.ToString(), ConnectFailedMessage(ex.Message, db.RequiresVpn), "QUERY_CONNECT_FAILED", sw.ElapsedMilliseconds, db.Environment);
         }
-        catch (DbException ex)
+        finally
         {
-            return QueryResult.Fail(project, DatabaseType.ToString(), $"写操作执行错误: {ex.Message}", "QUERY_ERROR", sw.ElapsedMilliseconds, db.Environment);
+            // 归还连接时的驱动异常不能顶替结果或正在传播的异常：静默释放，只记日志
+            await DisposeQuietlyAsync(conn, project, db);
         }
     }
 
@@ -361,13 +538,26 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
     /// </summary>
     public async Task<IReadOnlyList<SchemaSection>> GetSchemaAsync(string project, ResolvedDatabase db, string? table, string? owner, CancellationToken ct)
     {
+        // 计时器在公共方法入口启动：会话异常重试时，整体耗时覆盖两次尝试（各段仍各自计时）
         var sw = Stopwatch.StartNew();
+        return await RunWithSessionRecoveryAsync(project, db, sw, ct,
+            () => GetSchemaAttemptAsync(project, db, table, owner, sw, ct),
+            (fault, elapsed) => (IReadOnlyList<SchemaSection>)new[] { new SchemaSection(fault.SectionName ?? "tables", QueryResult.Fail(project, DatabaseType.ToString(), ProviderFailureRules.ReadSessionFaultMessage(fault.Message), ProviderFailureRules.SessionFaultCode, elapsed, db.Environment)) });
+    }
+
+    /// <summary>
+    /// 元数据查询的一次尝试（行为见上面的公共方法）。段循环里抛 SessionFaultException 表示连接会话异常
+    /// （连接池已丢弃，SectionName 为出错的段），由调用方决定是否重试。
+    /// </summary>
+    private async Task<IReadOnlyList<SchemaSection>> GetSchemaAttemptAsync(string project, ResolvedDatabase db, string? table, string? owner, Stopwatch sw, CancellationToken ct)
+    {
         IReadOnlyList<SchemaSectionTemplate> sections = SchemaExecutor.BuildSections(db.Type, table, owner);
         bool connected = false; // 建连阶段标志——建连阶段的驱动异常归 QUERY_CONNECT_FAILED
+        DbConnection? conn = null; // 在 finally 里释放：归还时的驱动异常不能顶替结果或正在传播的异常（见 DisposeQuietlyAsync）
 
         try
         {
-            await using DbConnection conn = CreateConnection(db.ConnectionString);
+            conn = CreateConnection(db.ConnectionString);
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             connectCts.CancelAfter(TimeSpan.FromSeconds(db.ConnectTimeoutSeconds));
             try
@@ -432,6 +622,20 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
                 }
                 catch (DbException ex)
                 {
+                    switch (ClassifyExecutionFailure(ex, queryCts, ct))
+                    {
+                        case CancelFailureKind.ServerTimeout:
+                            // 超时定时器已触发、驱动随后才报错：与段内「元数据查询超时」分支同口径（段名 + 段内耗时）
+                            return new[] { new SchemaSection(section.Name, QueryResult.Fail(project, DatabaseType.ToString(), QueryTimeoutMessage(db.ReadCommandTimeout), "QUERY_TIMEOUT", sectionSw.ElapsedMilliseconds, db.Environment)) };
+                        case CancelFailureKind.ClientCanceled:
+                            // 外部已取消：转成 OperationCanceledException，与驱动直接抛它时走同一条路（向上传播）
+                            throw new OperationCanceledException("查询被取消", ex, ct);
+                        case CancelFailureKind.SessionFault:
+                            // 会话异常（理由见 ExecuteQueryAttemptAsync）：趁连接仍被持有清掉连接池，整次调用交给上层重试，段名随异常带出
+                            TryDiscardConnection(conn, project, db);
+                            throw new SessionFaultException(ex, section.Name);
+                    }
+
                     // 任一段失败（表不存在等）即短路返回，调用方透传错误
                     return new[] { new SchemaSection(section.Name, QueryResult.Fail(project, DatabaseType.ToString(), $"元数据查询错误: {ex.Message}", "QUERY_ERROR", sectionSw.ElapsedMilliseconds, db.Environment)) };
                 }
@@ -462,6 +666,11 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
             // 建连之后未归入段循环的驱动异常：包装为失败段，不逃逸
             return new[] { new SchemaSection("tables", QueryResult.Fail(project, DatabaseType.ToString(), $"元数据查询错误: {ex.Message}", "QUERY_ERROR", sw.ElapsedMilliseconds, db.Environment)) };
         }
+        finally
+        {
+            // 归还连接时的驱动异常不能顶替结果或正在传播的异常：静默释放，只记日志
+            await DisposeQuietlyAsync(conn, project, db);
+        }
     }
 
     /// <summary>
@@ -480,12 +689,22 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
     public async Task<QueryResult> ExecuteSchemaQueryAsync(string project, ResolvedDatabase db, string sql, string paramValue, string? owner, CancellationToken ct)
     {
         // 整条查询计时（使用审计 T11）：建连之后到读完；成功与失败都写。
-        // 声明在 try 之外（catch 块里要读），启动推迟到建连成功之后
+        // 会话异常重试时每次尝试重新计时，返回最后一次尝试的耗时（不含建连）；建连超时或建连失败时计时尚未开始，耗时记 0。
         var sw = new Stopwatch();
+        return await RunWithSessionRecoveryAsync(project, db, sw, ct,
+            () => ExecuteSchemaQueryAttemptAsync(project, db, sql, paramValue, owner, sw, ct),
+            (fault, elapsed) => QueryResult.Fail(project, DatabaseType.ToString(), ProviderFailureRules.ReadSessionFaultMessage(fault.Message), ProviderFailureRules.SessionFaultCode, elapsed, db.Environment));
+    }
+
+    /// <summary>单条元数据查询的一次尝试（计时口径见上面的公共方法）。抛 SessionFaultException 表示连接会话异常（连接池已丢弃），由调用方决定是否重试。</summary>
+    private async Task<QueryResult> ExecuteSchemaQueryAttemptAsync(string project, ResolvedDatabase db, string sql, string paramValue, string? owner, Stopwatch sw, CancellationToken ct)
+    {
+        sw.Reset(); // 每次尝试从头计时：重试在建连阶段就失败时耗时记 0，而不是上一次尝试的耗时
         bool connected = false; // 建连阶段标志——建连阶段的驱动异常归 QUERY_CONNECT_FAILED
+        DbConnection? conn = null; // 在 finally 里释放：归还时的驱动异常不能顶替结果或正在传播的异常（见 DisposeQuietlyAsync）
         try
         {
-            await using DbConnection conn = CreateConnection(db.ConnectionString);
+            conn = CreateConnection(db.ConnectionString);
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             connectCts.CancelAfter(TimeSpan.FromSeconds(db.ConnectTimeoutSeconds));
             try
@@ -499,35 +718,61 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
             }
 
             connected = true;
-            sw.Start();
-            await using DbCommand cmd = conn.CreateCommand();
-            (string adaptedSql, string paramName) = AdaptSchemaTemplate(sql);
-            if (!string.IsNullOrWhiteSpace(owner))
-            {
-                adaptedSql = AdaptOwnerTemplate(adaptedSql);
-            }
-            cmd.CommandText = adaptedSql;
-            cmd.CommandTimeout = db.ReadCommandTimeout;
-            // 用户参数必须先于表参数添加：ODP.NET 按位置绑定
-            if (!string.IsNullOrWhiteSpace(owner))
-            {
-                DbParameter ownerParam = cmd.CreateParameter();
-                ownerParam.ParameterName = OwnerSchemaPlaceholder.ParamName;
-                ownerParam.Value = owner;
-                cmd.Parameters.Add(ownerParam);
-            }
-            DbParameter p = cmd.CreateParameter();
-            p.ParameterName = paramName;
-            p.Value = paramValue;
-            cmd.Parameters.Add(p);
+            sw.Restart(); // 每次尝试重新计时（首次等同 Start）
 
             // 执行阶段服务端硬取消：与 ExecuteQueryAsync 读路径一致
             using var queryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             queryCts.CancelAfter(TimeSpan.FromSeconds(db.ReadCommandTimeout));
 
-            await using DbDataReader reader = await cmd.ExecuteReaderAsync(queryCts.Token);
-            var (columns, rows, truncated) = await ReadAsync(reader, db.MaxRows, queryCts.Token);
-            return QueryResult.Ok(project, DatabaseType.ToString(), columns, rows, db.MaxRows, truncated, sw.ElapsedMilliseconds, db.Environment);
+            // 执行阶段单独包一层：catch 里要用到 conn 与 queryCts。两者的声明必须留在原处——
+            // 连接对象的创建要留在 try 内（归建连失败），超时计时要从建连之后起算。
+            try
+            {
+                await using DbCommand cmd = conn.CreateCommand();
+                (string adaptedSql, string paramName) = AdaptSchemaTemplate(sql);
+                if (!string.IsNullOrWhiteSpace(owner))
+                {
+                    adaptedSql = AdaptOwnerTemplate(adaptedSql);
+                }
+                cmd.CommandText = adaptedSql;
+                cmd.CommandTimeout = db.ReadCommandTimeout;
+                // 用户参数必须先于表参数添加：ODP.NET 按位置绑定
+                if (!string.IsNullOrWhiteSpace(owner))
+                {
+                    DbParameter ownerParam = cmd.CreateParameter();
+                    ownerParam.ParameterName = OwnerSchemaPlaceholder.ParamName;
+                    ownerParam.Value = owner;
+                    cmd.Parameters.Add(ownerParam);
+                }
+                DbParameter p = cmd.CreateParameter();
+                p.ParameterName = paramName;
+                p.Value = paramValue;
+                cmd.Parameters.Add(p);
+
+                await using DbDataReader reader = await cmd.ExecuteReaderAsync(queryCts.Token);
+                var (columns, rows, truncated) = await ReadAsync(reader, db.MaxRows, queryCts.Token);
+                return QueryResult.Ok(project, DatabaseType.ToString(), columns, rows, db.MaxRows, truncated, sw.ElapsedMilliseconds, db.Environment);
+            }
+            catch (DbException ex)
+            {
+                // 驱动可能把取消报成 DbException（如 ODP.NET 的 ORA-01013）：先按令牌状态归类，其余才是普通执行错误
+                switch (ClassifyExecutionFailure(ex, queryCts, ct))
+                {
+                    case CancelFailureKind.ServerTimeout:
+                        // 超时定时器已触发、驱动随后才报错：与下面「超时 CTS 触发」分支同一结果
+                        return QueryResult.Fail(project, DatabaseType.ToString(), QueryTimeoutMessage(db.ReadCommandTimeout), "QUERY_TIMEOUT", sw.ElapsedMilliseconds, db.Environment);
+                    case CancelFailureKind.ClientCanceled:
+                        // 外部已取消：转成 OperationCanceledException，与驱动直接抛它时走同一条路（向上传播）
+                        throw new OperationCanceledException("查询被取消", ex, ct);
+                    case CancelFailureKind.SessionFault:
+                        // 会话异常（理由见 ExecuteQueryAttemptAsync）；这次尝试的耗时到此为止
+                        TryDiscardConnection(conn, project, db);
+                        sw.Stop();
+                        throw new SessionFaultException(ex);
+                }
+
+                return QueryResult.Fail(project, DatabaseType.ToString(), $"元数据查询错误: {ex.Message}", "QUERY_ERROR", sw.ElapsedMilliseconds, db.Environment);
+            }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -544,13 +789,14 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
             sw.Stop();
             return QueryResult.Fail(project, DatabaseType.ToString(), ConnectFailedMessage(ex.Message, db.RequiresVpn), "QUERY_CONNECT_FAILED", sw.ElapsedMilliseconds, db.Environment);
         }
-        catch (DbException ex)
-        {
-            return QueryResult.Fail(project, DatabaseType.ToString(), $"元数据查询错误: {ex.Message}", "QUERY_ERROR", sw.ElapsedMilliseconds, db.Environment);
-        }
         catch (TimeoutException ex)
         {
             return QueryResult.Fail(project, DatabaseType.ToString(), $"元数据查询超时: {ex.Message}", "QUERY_TIMEOUT", sw.ElapsedMilliseconds, db.Environment);
+        }
+        finally
+        {
+            // 归还连接时的驱动异常不能顶替结果或正在传播的异常：静默释放，只记日志
+            await DisposeQuietlyAsync(conn, project, db);
         }
     }
 
@@ -584,5 +830,12 @@ public abstract class DatabaseProviderBase : IDatabaseProvider
             rows.Add(row);
         }
         return (columns, rows, truncated);
+    }
+
+    /// <summary>一次执行尝试内部抛出：连接会话异常（连接池已丢弃）。只有基类的执行方法抛，由外层的自愈逻辑处置。</summary>
+    private sealed class SessionFaultException(DbException inner, string? sectionName = null) : Exception(inner.Message, inner)
+    {
+        /// <summary>段循环里出错的段名；其余路径为 null。</summary>
+        public string? SectionName { get; } = sectionName;
     }
 }

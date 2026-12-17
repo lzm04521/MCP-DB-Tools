@@ -29,6 +29,29 @@ public sealed class TestConnectionResult
     public string? Error { get; init; }
 }
 
+/// <summary>重置连接池请求：只对已保存的环境生效，按已保存的项目名、环境名定位。</summary>
+public sealed class ResetPoolRequest
+{
+    [JsonPropertyName("project")]
+    public string Project { get; init; } = string.Empty;
+
+    [JsonPropertyName("environment")]
+    public string Environment { get; init; } = string.Empty;
+}
+
+/// <summary>
+/// 重置连接池结果。驱动不报告「实际清掉了多少连接」（ODP.NET 对从未建立的池也不报错），
+/// 所以成功只表示重置已执行、没有出错，不代表一定有连接被关闭。
+/// </summary>
+public sealed class ResetPoolResult
+{
+    [JsonPropertyName("success")]
+    public bool Success { get; init; }
+
+    [JsonPropertyName("error")]
+    public string? Error { get; init; }
+}
+
 /// <summary>单个备份文件信息（列表项）。</summary>
 public sealed class BackupItem
 {

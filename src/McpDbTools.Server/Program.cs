@@ -369,6 +369,19 @@ catch (Exception ex)
     api.MapPost("/test-connection", async (TestConnectionRequest request, AdminConfigService service, CancellationToken cancellationToken) =>
         Results.Ok(await service.TestConnectionAsync(request, cancellationToken)));
 
+    // 重置连接池：只对已保存的环境生效（按已保存的项目名、环境名）。某个环境连接成片异常时的手动恢复入口
+    api.MapPost("/pools/reset", (ResetPoolRequest request, AdminConfigService service, ILogger<AdminConfigService> logger) =>
+    {
+        ResetPoolResult result = service.ResetPool(request.Project, request.Environment);
+        if (!result.Success)
+        {
+            return Results.Json(new { error = result.Error }, statusCode: StatusCodes.Status400BadRequest);
+        }
+        // 手动重置是排障动作，留一条日志便于和同时段的查询失败对时间
+        logger.LogInformation("已重置连接池：{Project}/{Environment}", request.Project, request.Environment);
+        return Results.Ok(new { success = true, project = request.Project, environment = request.Environment });
+    });
+
     // 环境实际信息：只读快照，供「项目管理」页展示；页面不是采集触发点，这里不发起采集
     api.MapGet("/environment-info", (EnvironmentInfoService service) =>
         Results.Ok(AdminEnvironmentInfoBuilder.Build(service.Snapshot())));

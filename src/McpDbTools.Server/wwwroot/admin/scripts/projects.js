@@ -150,6 +150,14 @@
                 </div>
                 <div class="card-title-actions">
                   <button
+                    id="resetPoolBtn"
+                    type="button"
+                    class="button secondary"
+                    title="重置该环境（已保存配置）的连接池：关闭空闲连接，正在执行的查询不受影响；某个环境的连接成片报错时用"
+                  >
+                    重置连接池
+                  </button>
+                  <button
                     id="testConnectionBtn"
                     type="button"
                     class="button secondary"
@@ -358,7 +366,7 @@
       'projectList', 'emptyState', 'editor', 'projectName', 'projectNameHelp', 'projectDisplayName',
       'defaultEnvironment', 'requiresVpn', 'copyProjectBtn', 'deleteProjectBtn', 'addEnvironmentBtn',
       'environmentTabs', 'environmentEditor', 'deleteEnvironmentBtn',
-      'testConnectionBtn', 'testConnectionResult',
+      'resetPoolBtn', 'testConnectionBtn', 'testConnectionResult',
       'environmentInfo', 'environmentInfoTime', 'environmentInfoBody',
       'productionWarning', 'allowWriteWarning', 'blockFuzzyMatchWarning', 'environmentName', 'environmentNameHelp', 'environmentDisplayName',
       'environmentKeyToggle', 'environmentKeyList',
@@ -802,7 +810,40 @@
     el.deleteProjectBtn.addEventListener('click', deleteProject);
     el.deleteEnvironmentBtn.addEventListener('click', deleteEnvironment);
     el.testConnectionBtn.addEventListener('click', testConnection);
+    el.resetPoolBtn.addEventListener('click', resetPool);
     el.connectionFormBtn.addEventListener('click', openConnectionForm);
+  }
+
+  /**
+   * 重置当前环境（按已保存的配置）的连接池：关闭空闲连接，正在执行的查询不受影响；不连库。
+   * 某个环境的连接成片报「语句被取消」类错误时的手动恢复入口。查询用的是已保存的配置，
+   * 所以页面上的未保存修改不参与：还没保存过的新环境先提示保存（改名未保存时仍按旧 key 重置，与查询用的配置一致）。
+   */
+  async function resetPool() {
+    const project = activeProject();
+    const env = activeEnvironment();
+    if (!project?.originalName || !env?.originalName) {
+      window.adminUi.showToast('请先保存该环境，再重置连接池', true);
+      return;
+    }
+
+    el.resetPoolBtn.disabled = true;
+    try {
+      await window.adminApi.requestJson('/admin/api/pools/reset', {
+        method: 'POST',
+        body: JSON.stringify({
+          project: project.originalName,
+          environment: env.originalName
+        })
+      });
+      // 驱动不报告实际清掉了多少连接（该环境没建过池时也是静默返回），所以只说做了什么、不说结果
+      window.adminUi.showToast(
+        `已重置 ${project.originalName}/${env.originalName} 的连接池：关闭空闲连接，正在执行的查询不受影响`);
+    } catch (error) {
+      window.adminUi.showToast(error.message, true);
+    } finally {
+      el.resetPoolBtn.disabled = false;
+    }
   }
 
   /** 测试当前编辑框里的连接（用未保存的值即时验证）。 */

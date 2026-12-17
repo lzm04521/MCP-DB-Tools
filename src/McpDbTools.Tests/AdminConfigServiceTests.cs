@@ -76,6 +76,101 @@ public class AdminConfigServiceTests : IDisposable
         }
     }
 
+    // ───────── 重置连接池：只对已保存的环境生效，按已保存的项目名、环境名定位 ─────────
+
+    /// <summary>一个项目（erp）、一个环境（prod）的最小配置；类型与连接串由用例指定。</summary>
+    private static string SavedConfig(string typeJson, string connectionString)
+        => "{\"databases\":{\"erp\":{\"defaultEnvironment\":\"prod\",\"environments\":{\"prod\":{\"type\":\"" + typeJson
+            + "\",\"connectionString\":\"" + connectionString + "\"}}}}}";
+
+    [Theory]
+    [InlineData(null, "prod", "项目不能为空")]
+    [InlineData(" ", "prod", "项目不能为空")]
+    [InlineData("erp", null, "环境不能为空")]
+    [InlineData("erp", "", "环境不能为空")]
+    public void ResetPool_MissingName_Fails(string? project, string? environment, string expectedError)
+    {
+        var (store, service, _) = Create(SavedConfig("sqlserver", "Server=.;Database=db;User Id=sa;Password=secret;"));
+
+        using (store)
+        {
+            ResetPoolResult result = service.ResetPool(project, environment);
+
+            Assert.False(result.Success);
+            Assert.Equal(expectedError, result.Error);
+        }
+    }
+
+    [Fact]
+    public void ResetPool_UnknownProject_Fails()
+    {
+        var (store, service, _) = Create(SavedConfig("sqlserver", "Server=.;Database=db;User Id=sa;Password=secret;"));
+
+        using (store)
+        {
+            ResetPoolResult result = service.ResetPool("nope", "prod");
+
+            Assert.False(result.Success);
+            Assert.Equal("项目不存在: nope", result.Error);
+        }
+    }
+
+    [Fact]
+    public void ResetPool_UnknownEnvironment_Fails_ListingAvailable()
+    {
+        var (store, service, _) = Create(SavedConfig("sqlserver", "Server=.;Database=db;User Id=sa;Password=secret;"));
+
+        using (store)
+        {
+            ResetPoolResult result = service.ResetPool("erp", "uat");
+
+            Assert.False(result.Success);
+            Assert.Equal("环境不存在: uat。项目 erp 可用环境: prod", result.Error);
+        }
+    }
+
+    [Theory]
+    [InlineData(DatabaseType.SqlServer, "sqlserver")]
+    [InlineData(DatabaseType.MySql, "mysql")]
+    [InlineData(DatabaseType.Oracle, "oracle")]
+    [InlineData(DatabaseType.PostgreSql, "postgresql")]
+    public void ResetPool_SavedEnvironment_Succeeds(DatabaseType type, string typeJson)
+    {
+        // 随机主机名保证这个进程里从未为该连接串建过池：没有可清的东西，但请求成立、不能出错，也不连库
+        string suffix = Guid.NewGuid().ToString("N");
+        string cs = type switch
+        {
+            DatabaseType.Oracle => $"User Id=demo;Password=demo;Data Source=pool-reset-{suffix}",
+            DatabaseType.PostgreSql => $"Host=pool-reset-{suffix}.invalid;Database=demo;Username=demo;Password=demo",
+            DatabaseType.MySql => $"Server=pool-reset-{suffix}.invalid;Database=demo;User ID=demo;Password=demo",
+            _ => $"Server=pool-reset-{suffix}.invalid;Database=demo;User Id=demo;Password=demo;TrustServerCertificate=True"
+        };
+        var (store, service, _) = Create(SavedConfig(typeJson, cs));
+
+        using (store)
+        {
+            ResetPoolResult result = service.ResetPool("erp", "prod");
+
+            Assert.True(result.Success);
+            Assert.Null(result.Error);
+        }
+    }
+
+    [Fact]
+    public void ResetPool_MalformedConnectionString_Fails_InsteadOfThrowing()
+    {
+        // 畸形连接串真实可达（配置解析失败时保留原串）：清池抛什么都不能逃出服务层变成 500
+        var (store, service, _) = Create(SavedConfig("sqlserver", "not a connection string"));
+
+        using (store)
+        {
+            ResetPoolResult result = service.ResetPool("erp", "prod");
+
+            Assert.False(result.Success);
+            Assert.StartsWith("重置连接池失败：", result.Error);
+        }
+    }
+
     [Fact]
     public async Task SaveConfig_MissingProjects_Rejected_AndKeepsConfig()
     {

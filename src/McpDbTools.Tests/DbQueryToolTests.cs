@@ -325,10 +325,14 @@ public class DbQueryToolTests : IDisposable
     }
 
     /// <summary>构造带抛异常 stub provider 的工具：验证逃逸异常路径也记审计（阶段 3）。</summary>
-    private (DbQueryTool tool, AuditLogger audit) CreateToolWithThrowingProvider(Exception toThrow)
+    private (DbQueryTool tool, AuditLogger audit) CreateToolWithThrowingProvider(Exception toThrow, bool allowWrite = false)
     {
         string configPath = Path.Combine(_tempDir, "config.json");
-        string json = "{\"databases\":{\"erp\":{\"defaultEnvironment\":\"prod\",\"environments\":{\"prod\":{\"type\":\"sqlserver\",\"connectionString\":\"cs\"}}}},\"maintenance\":{\"auditRecordResults\":true}}";
+        // allowWrite=true 时 prod 环境带 allowWrite：dryRun 只对写语句生效，要走到 provider 必须先过写权限
+        string env = allowWrite
+            ? "\"prod\":{\"type\":\"sqlserver\",\"connectionString\":\"cs\",\"allowWrite\":true}"
+            : "\"prod\":{\"type\":\"sqlserver\",\"connectionString\":\"cs\"}";
+        string json = "{\"databases\":{\"erp\":{\"defaultEnvironment\":\"prod\",\"environments\":{" + env + "}}},\"maintenance\":{\"auditRecordResults\":true}}";
         File.WriteAllText(configPath, json);
         using var loggerFactory = LoggerFactory.Create(_ => { });
         var options = Options.Create(new ConfigStoreOptions { ConfigPath = configPath });
@@ -367,6 +371,22 @@ public class DbQueryToolTests : IDisposable
         using (audit)
         {
             string json = await tool.ExecuteQuery("erp", "SELECT 1");
+            audit.Flush(); // 测试同步排空
+            var page = audit.Query(new AuditLogQuery());
+            Assert.Single(page.Items);
+            Assert.StartsWith("FAIL QUERY_CANCELED", json);
+        }
+    }
+
+    [Fact]
+    public async Task DryRun_Audit_Logged_OnCancellation()
+    {
+        // dryRun 的 COUNT 预估同样经 provider.ExecuteQueryAsync：客户端取消不能逃逸出工具层，
+        // 要与主执行路径一致（记审计 + QUERY_CANCELED）
+        var (tool, audit) = CreateToolWithThrowingProvider(new OperationCanceledException(), allowWrite: true);
+        using (audit)
+        {
+            string json = await tool.ExecuteQuery("erp", "UPDATE t SET a = 1 WHERE id < 10", dryRun: true);
             audit.Flush(); // 测试同步排空
             var page = audit.Query(new AuditLogQuery());
             Assert.Single(page.Items);

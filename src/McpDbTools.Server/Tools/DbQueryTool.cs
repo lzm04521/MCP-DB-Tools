@@ -137,6 +137,12 @@ public sealed class DbQueryTool
                 _audit.Log(MakeEntry(project, env, db.Type.ToString(), $"[dryRun] {sql}", 0, 0, false, ex.Message));
                 return QueryResult.Fail(project, db.Type.ToString(), ex.Message, "RATE_LIMITED", environment: env).Serialize(rowFormat);
             }
+            catch (OperationCanceledException)
+            {
+                // 客户端取消/超时：与主执行路径一致，记审计后返回失败，不让异常逃逸（不记审计）
+                _audit.Log(MakeEntry(project, env, db.Type.ToString(), $"[dryRun] {sql}", 0, 0, false, "查询被取消（客户端超时或中断）"));
+                return QueryResult.Fail(project, db.Type.ToString(), "查询被取消", "QUERY_CANCELED", environment: env).Serialize(rowFormat);
+            }
             _audit.Log(MakeEntry(project, env, db.Type.ToString(), $"[dryRun] {sql}", estResult.RowCount, estResult.ExecutionTimeMs, estResult.Success, estResult.Error));
             if (!estResult.Success)
             {
